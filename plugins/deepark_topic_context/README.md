@@ -1,7 +1,7 @@
-# DeepArk Topic Context v0.1.0
+# DeepArk Topic Context v0.2.0
 
-Status: v0.1.0 was released to production on 2026-11-30 from `554f84c` and
-is in use. Production configuration controls activation and authorized groups.
+Status: v0.2.0 is pending review. See docs/OPERATIONS.md for the deployed version.
+Production configuration controls activation and authorized groups.
 Target: AstrBot 4.29.3 / Python 3.12.15.
 
 ## Behavior
@@ -73,7 +73,7 @@ preprocessing finishes after newer messages were classified stays as context. Co
 evaluates the triggering image description with the same participation rules
 and quotas as text. Requests with only the current image use AstrBot's native
 image handling and configured tools. Requests enriched with topic history use
-the topic plugin's read-only tool set.
+the same execution checks as text requests.
 
 The configured vision provider receives the image itself. Captions screened as
 sensitive before recognition are not submitted. The plugin screens returned
@@ -100,8 +100,14 @@ and removes duplicate companion human-history injection when a topic snapshot is
 available. Without the new plugin, without an established topic, or on bridge
 failure, the original companion path remains. It does not alter companion budgets,
 permission gates, bot-reply freshness checks, output checks, or outbound transport.
-Requests enriched by the topic plugin have an empty tool set so withdrawn
-topic context cannot reach a write-capable tool through the SDK loop.
+Enriched requests retain the tools already granted by AstrBot and companion.
+Request-local copies check the topic epoch and effective group and session
+permissions before invoking a handler, MCP call or dispatch. Background jobs
+and handoffs are checked at dispatch. An authorization lookup failure denies
+the call. Reset or detected revocation replaces the injected block in the
+request and bound SDK system message with an empty withdrawn aside. The old
+reply is suppressed. This cannot recall data already sent to a provider or
+undo a running tool. Review allowed write tools before rollout.
 When the current message is the only available context, the plugin skips
 enrichment and preserves the configured tools.
 Other plugins and SDK tool-call histories retain their own context ownership; this

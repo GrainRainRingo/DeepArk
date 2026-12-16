@@ -3,6 +3,7 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 import json
 import re
+from weakref import WeakSet
 
 
 EVIDENCE_SECONDS = 120
@@ -93,6 +94,12 @@ class TopicState:
         self.revision = 0
         self.classified_through = None
         self.epoch_started_at = None
+        self.requests = WeakSet()
+
+    def invalidate_requests(self):
+        for request in list(self.requests):
+            request.invalidate()
+        self.requests.clear()
 
     def observe(self, mid, sender, text, now, addressed=False, *, awaiting_image=False, arrived_at=None):
         if not mid or (not text.strip() and not awaiting_image) or SENSITIVE.search(text):
@@ -103,6 +110,7 @@ class TopicState:
         if self.epoch_started_at is not None and at < self.epoch_started_at:
             return False
         if self.topic and at > self.idle_until:
+            self.invalidate_requests()
             self.epoch += 1
             self.epoch_started_at = at
             self.classified_through = None
@@ -288,7 +296,10 @@ class TopicState:
                              "relation":relation,
                              "topic":m.topic,"at":m.at})
             used += len(text)
-        selected.sort(key=lambda x:x["at"])
+        # Priority allocation runs newest-first. Restore arrival order even
+        # when the clock assigned multiple messages the same timestamp.
+        order = {row.id: index for index, row in enumerate(self.messages)}
+        selected.sort(key=lambda x: order[x["id"]])
         return {"main_topic":self.topic if active else "", "candidate_topic":candidate,
                 "metrics":metrics,"messages":selected,"addressed_id":addressed_id}
 
@@ -302,15 +313,21 @@ class TopicStore:
 
     def get(self, scope, now):
         for key in list(self.sessions):
-            if now-self.sessions[key].last_seen>self.ttl: del self.sessions[key]
+            if now-self.sessions[key].last_seen>self.ttl: self.forget(key)
         if scope not in self.sessions:
-            while len(self.sessions)>=self.max_sessions: self.sessions.popitem(last=False)
+            while len(self.sessions)>=self.max_sessions: self.forget(next(iter(self.sessions)))
             self.sessions[scope]=TopicState(now)
         self.sessions.move_to_end(scope)
         return self.sessions[scope]
 
     def forget(self, scope):
-        self.sessions.pop(scope,None)
+        state = self.sessions.pop(scope, None)
+        if state is not None:
+            state.invalidate_requests()
+
+    def clear(self):
+        for scope in list(self.sessions):
+            self.forget(scope)
 
     def reset(self, scope, at):
         self.forget(scope)

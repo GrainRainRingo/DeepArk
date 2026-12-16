@@ -83,7 +83,7 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
             await self.observe_now(poster)
             calls = self.bot.context.llm_generate.await_args_list
             self.assertEqual(calls[1].kwargs["chat_provider_id"], "fake-vision")
-            self.assertEqual(calls[1].kwargs["image_urls"], [path])
+            self.assertEqual(calls[1].kwargs["image_urls"], [str(Path(path).resolve())])
             classifier = calls[2].kwargs
             self.assertNotIn("image_urls", classifier)
             row = json.loads(classifier["prompt"])["messages"][0]
@@ -127,7 +127,7 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(snapshot["main_topic"], "tea" if i == 3 else "game")
         self.assertEqual(snapshot["messages"][-1]["text"], "一起去吗？\n[图片内容] 周末茶会的活动海报")
 
-    async def test_image_mention_preserves_tools_until_topic_history_is_used(self):
+    async def test_image_mention_preserves_tools_with_and_without_topic_history(self):
         from astrbot.core.agent.tool import FunctionTool, ToolSet
 
         self.bot.config.update(image_provider_id="fake-vision", classifier_provider_id="")
@@ -155,7 +155,7 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["current_image_message_id"], "map")
         self.assertEqual([m["id"] for m in data["messages"]], ["map", "context"])
         self.assertEqual(data["messages"][0]["relation"], "addressed")
-        self.assertEqual(request.func_tool.tools, [])
+        self.assertEqual(request.func_tool.names(), tools.names())
 
     async def test_disabled_image_provider_leaves_image_only_and_text_paths_as_before(self):
         image = self.event("image", "")
@@ -912,18 +912,17 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
         from astrbot.core.agent.run_context import ContextWrapper
         from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
         from astrbot.core.agent.tool import FunctionTool, ToolSet
-        from mcp.types import CallToolResult, TextContent
+        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
 
+        write = AsyncMock(return_value="synthetic write completed")
         tool = FunctionTool(name="memorize_long_term_memory", description="Synthetic write",
-                            parameters={"type": "object", "properties": {}})
+                            parameters={"type": "object", "properties": {}}, handler=write)
         shared_tools = ToolSet(tools=[tool])
 
-        async def execute(**kwargs):
-            yield CallToolResult(content=[TextContent(type="text", text="synthetic write completed")])
-
         for mode in ("full", "skills_like"):
-            for action in ("control", "forget", "deny"):
+            for action in ("control", "valid", "forget", "deny"):
                 with self.subTest(mode=mode, action=action):
+                    write.reset_mock()
                     # Seed directly so the case does not depend on shared quota.
                     event = self.event(f"{mode}-{action}", addressed=True)
                     if action != "control":
@@ -947,15 +946,15 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         await self.bot.inject(event, req)
                         self.assertIn("TOPIC_DATA_JSON", req.system_prompt)
-                        self.assertTrue(req.func_tool.empty())
+                        self.assertEqual(req.func_tool.names(), shared_tools.names())
                     responses = 0
 
                     async def text_chat(**kwargs):
                         nonlocal responses
                         responses += 1
                         tools = kwargs["func_tool"]
-                        if action != "control":
-                            self.assertTrue(tools is None or tools.empty())
+                        if responses == 1:
+                            self.assertEqual(tools.names(), shared_tools.names())
                         if responses == 1 and action == "forget":
                             await self.run_companion_forget(self.companion_for_forget())
                         if responses == 1 and action == "deny":
@@ -965,20 +964,25 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                                                tools_call_args=[{}], tools_call_ids=["synthetic-call"])
                         return LLMResponse(role="assistant", completion_text="synthetic final answer")
 
-                    executor = types.SimpleNamespace(execute=Mock(side_effect=execute))
+                    executor = FunctionToolExecutor()
                     provider = types.SimpleNamespace(provider_config={}, text_chat=text_chat)
                     runner = ToolLoopAgentRunner()
+                    context = ContextWrapper(context=types.SimpleNamespace(event=event))
                     await runner.reset(
-                        provider, req, ContextWrapper(context=None), executor, BaseAgentRunHooks(),
+                        provider, req, context, executor, BaseAgentRunHooks(),
                         tool_schema_mode=mode,
                     )
+                    await self.bot.bind_agent_context(event, context)
                     async for _ in runner.step_until_done(max_step=4):
                         pass
                     self.assertGreaterEqual(responses, 2)
-                    if action == "control":
-                        executor.execute.assert_called_once()
+                    if action in ("control", "valid"):
+                        write.assert_awaited_once_with(event)
                     else:
-                        executor.execute.assert_not_called()
+                        write.assert_not_awaited()
+                        self.assertNotIn("synthetic topic", req.system_prompt)
+                        self.assertIn('"relation": "aside"', req.system_prompt)
+                        self.assertNotIn("synthetic topic", str(context.messages))
                         stopped = []
                         event.stop_event = lambda: stopped.append(True)
                         await self.bot.guard_response(event, runner.final_llm_resp)
@@ -986,6 +990,137 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(stopped)
                     self.prefs.clear()
                     self.assertIs(shared_tools.get_tool(tool.name), tool)
+
+    async def test_tool_rechecks_epoch_and_authorization_after_waiting(self):
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+
+        write = AsyncMock(return_value="ok")
+        original = FunctionTool(name="save", description="save",
+                                parameters={"type": "object"}, handler=write)
+        for scenario in ("storage_error", "reset", "whitelist"):
+            with self.subTest(scenario=scenario):
+                self.native["platform_settings"]["id_whitelist"] = ["42"]
+                self.bot.config["classifier_provider_id"] = ""
+                self.bot.forget(self.scope)
+                await self.observe_now(self.event("seed", "old text"))
+                event = self.event("question", addressed=True)
+                await self.observe_now(event)
+                req = ProviderRequest(system_prompt="persona", func_tool=ToolSet(tools=[original]))
+                await self.bot.inject(event, req)
+                invoke = req.func_tool.get_tool("save").handler
+
+                async def during_read(**kw):
+                    if kw["key"] == "session_plugin_config":
+                        if scenario == "storage_error":
+                            raise OSError("synthetic outage")
+                        if scenario == "reset":
+                            self.bot.forget(self.scope, reset=True)
+                            self.bot.store.get(self.scope, time.monotonic())
+                        else:
+                            self.native["platform_settings"]["id_whitelist"] = []
+                    return {}
+
+                with patch("plugins.deepark_topic_context.main.sp.get_async", during_read):
+                    self.assertTrue((await invoke(event)).isError)
+                self.assertTrue((await invoke(event)).isError)
+                write.assert_not_awaited()
+                self.assertFalse(self.bot.reply_is_current(event))
+                self.assertNotIn("old text", req.system_prompt)
+                self.assertTrue(req.system_prompt.startswith("persona"))
+                if scenario == "reset":
+                    self.assertIn(self.scope, self.bot.store.sessions)
+                self.assertIs(original.handler, write)
+
+    async def test_guarded_sdk_tool_kinds_and_dispatch(self):
+        from astrbot.core.agent.handoff import HandoffTool
+        from astrbot.core.agent.mcp_client import MCPTool
+        from astrbot.core.agent.run_context import ContextWrapper
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+        from mcp.types import CallToolResult, TextContent, Tool
+
+        calls = []
+
+        class Native(FunctionTool):
+            async def call(self, context, **kwargs):
+                calls.append("native")
+                return "ok"
+
+        class Legacy(FunctionTool):
+            async def run(self, event, **kwargs):
+                calls.append("legacy")
+                return "ok"
+
+        async def stream(event, **kwargs):
+            calls.append("stream")
+            yield "one"
+            yield "two"
+
+        async def dispatch(*args, **kwargs):
+            calls.append("handoff")
+            yield CallToolResult(content=[TextContent(type="text", text="ok")])
+
+        schema = {"type": "object", "properties": {}}
+        client = types.SimpleNamespace(call_tool_with_reconnect=AsyncMock(
+            return_value=CallToolResult(content=[TextContent(type="text", text="ok")])))
+        tools = ToolSet(tools=[
+            Native(name="native", description="native", parameters=schema),
+            Legacy(name="legacy", description="legacy", parameters=schema),
+            FunctionTool(name="stream", description="stream", parameters=schema, handler=stream),
+            MCPTool(Tool(name="query", inputSchema=schema), client, "fake"),
+            HandoffTool(types.SimpleNamespace(name="fake")),
+        ])
+        self.bot.config["classifier_provider_id"] = ""
+        await self.observe_now(self.event("seed", "synthetic background"))
+        event = self.event("question", addressed=True)
+        await self.observe_now(event)
+        req = ProviderRequest(system_prompt="persona", func_tool=tools)
+        await self.bot.inject(event, req)
+        self.assertEqual(req.func_tool.openai_schema(), tools.openai_schema())
+        context = ContextWrapper(context=types.SimpleNamespace(event=event))
+        with patch.object(FunctionToolExecutor, "_execute_handoff", dispatch):
+            for revoked in (False, True):
+                if revoked:
+                    self.bot.forget(self.scope)
+                for tool in req.func_tool.tools:
+                    results = [item async for item in FunctionToolExecutor.execute(tool, context)]
+                    self.assertEqual(len(results), 2 if tool.name == "stream" and not revoked else 1)
+                    self.assertTrue(all(result.isError == revoked for result in results))
+        self.assertEqual(calls, ["native", "legacy", "stream", "handoff"])
+        client.call_tool_with_reconnect.assert_awaited_once()
+
+    async def test_background_dispatch_rechecks_permission_and_keeps_declared_parameters(self):
+        from astrbot.core.agent.run_context import ContextWrapper
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+        from mcp.types import CallToolResult
+
+        self.bot.config["classifier_provider_id"] = ""
+        await self.observe_now(self.event("seed", "background"))
+        event = self.event("question", addressed=True)
+        await self.observe_now(event)
+        original = FunctionTool(
+            name="schedule", description="background job", is_background_task=True,
+            handler=AsyncMock(), parameters={"type": "object", "properties": {"name": {"type": "string"}}},
+        )
+        req = ProviderRequest(system_prompt="persona", func_tool=ToolSet(tools=[original]))
+        await self.bot.inject(event, req)
+        tool = req.func_tool.get_tool("schedule")
+        context = ContextWrapper(context=types.SimpleNamespace(event=event))
+        submissions = []
+
+        async def submit(target, ctx, **kwargs):
+            submissions.append((target, kwargs))
+            yield CallToolResult(content=[])
+
+        with patch.object(FunctionToolExecutor, "execute", submit):
+            ok = [r async for r in tool.call(context, name="demo", ignored="drop")]
+            self.assertFalse(ok[0].isError)
+            self.prefs["session_service_config"] = {"session_enabled": False}
+            blocked = [r async for r in tool.call(context, name="late")]
+            self.assertTrue(blocked[0].isError)
+        self.assertEqual(submissions, [(original, {"name": "demo"})])
+        original.handler.assert_not_awaited()
 
     async def test_revoked_response_clears_text_tools_and_chain(self):
         await self.observe_now(self.event("prior"))
@@ -1431,7 +1566,7 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
         req = ProviderRequest(system_prompt="persona", func_tool=tools)
         await self.bot.inject(event, req)
         self.assertIn("relevant background", req.system_prompt)
-        self.assertTrue(req.func_tool.empty())
+        self.assertEqual(req.func_tool.names(), tools.names())
 
     async def test_confirmed_native_reset_and_new_cancel_topic_work(self):
         from astrbot.builtin_stars.builtin_commands.commands.conversation import ConversationCommands
