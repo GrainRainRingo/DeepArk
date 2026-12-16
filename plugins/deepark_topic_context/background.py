@@ -5,9 +5,13 @@ authorization callback between history lookup, agent build and execution.
 Use the same SDK services locally so other plugins keep their own executor.
 """
 import json
+from contextlib import aclosing
+from copy import copy
 
 from astrbot.core import astr_agent_tool_exec as sdk
 from astrbot.core import astr_main_agent
+
+from .request_guard import denied, guarded_tool
 
 
 def _config(ctx, scope, timeout):
@@ -24,7 +28,7 @@ def _config(ctx, scope, timeout):
         fallback_provider_ids=agent.get("model", {}).get("fallback_provider_ids", []),
         **sdk.resolve_context_compression_config(agent.get("compression", {})),
         streaming_response=provider.get("stream", False),
-        llm_safety_mode=persona.get("llm_safety_mode", True),
+        llm_safety_mode=persona.get("safety_mode", True),
         safety_mode_strategy=persona.get("safety_mode_strategy", "system_prompt"),
         computer_use_runtime=provider.get("computer_use_runtime", "none"),
         sandbox_cfg=provider.get("sandbox", {}),
@@ -33,7 +37,36 @@ def _config(ctx, scope, timeout):
     return config, steps
 
 
-async def wake_if_authorized(permitted, run_context, *, task_id, tool_name, result_text,
+def _send_tool(tool, scope, current, stop, snapshot):
+    local = copy(tool)
+
+    async def send(context, **kwargs):
+        if stop.is_set() or context.context.event.unified_msg_origin != scope:
+            return denied()
+        authorized = await current()
+        if not tool.active:
+            return denied()
+        if not authorized:
+            # Reset/deletion and explicit cancellation have no grace period.
+            if not snapshot.session_revoked and (stop.is_set() or not snapshot.valid):
+                return denied()
+            messages = kwargs.get("messages")
+            if ((kwargs.get("session") or scope) != scope
+                    or not isinstance(messages, list) or not messages
+                    or not all(isinstance(m, dict) and m.get("type") == "plain" for m in messages)):
+                return denied()
+            # Shared by concurrent jobs from this request. No await between
+            # checking and consuming the single attempt, even on send failure.
+            if not snapshot.final_send_available:
+                return denied()
+            snapshot.final_send_available = False
+        return await tool.call(context, **kwargs)
+
+    local.call = send
+    return local
+
+
+async def wake_if_authorized(permitted, snapshot, authorize, run_context, *, task_id, tool_name, result_text,
                              tool_args, note, summary_name, extra_result_fields=None):
     origin = run_context.context.event
     ctx = run_context.context.context
@@ -59,6 +92,8 @@ async def wake_if_authorized(permitted, run_context, *, task_id, tool_name, resu
     result = dict(task_id=task_id, tool_name=tool_name, result=result_text, tool_args=tool_args)
     result.update(extra_result_fields or {})
     event.set_extra("background_task_result", result)
+    manager = ctx.get_llm_tool_manager()
+    sender = manager.get_builtin_tool(sdk.SendMessageToUserTool)
     request = sdk.ProviderRequest(
         conversation=conversation, contexts=json.loads(conversation.history),
         system_prompt=sdk.BACKGROUND_TASK_RESULT_WOKE_SYSTEM_PROMPT.format(
@@ -73,7 +108,7 @@ async def wake_if_authorized(permitted, run_context, *, task_id, tool_name, resu
             "otherwise the user will not see the result. "
             "After completing your task, summarize and output your actions and results."
         ),
-        func_tool=sdk.ToolSet(tools=[ctx.get_llm_tool_manager().get_builtin_tool(sdk.SendMessageToUserTool)]),
+        func_tool=sdk.ToolSet(tools=[sender]),
     )
     config, steps = _config(ctx, scope, run_context.tool_call_timeout)
     built = await astr_main_agent.build_main_agent(
@@ -85,8 +120,23 @@ async def wake_if_authorized(permitted, run_context, *, task_id, tool_name, resu
     if not await current():
         return
     runner = built.agent_runner
-    async for _ in runner.step_until_done(steps):
-        pass
+
+    async def background_access(owner, registry, name):
+        return await authorize(owner, registry, name) and await current()
+
+    # The builder can add tools. Protect the actual set used by this runner
+    # without changing cached builtins or another request's tool instances.
+    if runner.req.func_tool is not None:
+        runner.req.func_tool = sdk.ToolSet(tools=[
+            _send_tool(tool, scope, current, stop, snapshot)
+            if tool is sender and type(tool) is sdk.SendMessageToUserTool
+            else guarded_tool(tool, background_access, manager, snapshot)
+            for tool in runner.req.func_tool.tools
+        ])
+    async with aclosing(runner.step_until_done(steps)) as responses:
+        async for response in responses:
+            if getattr(response, "type", None) == "tool_call_result" and not await current():
+                return
     if not await current():
         return
     response = runner.get_final_llm_resp()

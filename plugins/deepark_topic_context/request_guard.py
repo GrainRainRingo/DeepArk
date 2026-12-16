@@ -35,6 +35,8 @@ class TopicRequest:
         self.context = None
         self.valid = True
         self.background_stop = None
+        self.session_revoked = False
+        self.final_send_available = True
 
     def bind(self, context):
         self.context = context
@@ -78,13 +80,14 @@ def guarded_callable(original, allowed):
 class GuardedDispatch(FunctionTool):
     """Handoff and background dispatch bypass the normal local handler path."""
 
-    def __init__(self, tool, allowed, snapshot):
+    def __init__(self, tool, allowed, snapshot, authorize):
         super().__init__(name=tool.name, description=tool.description,
                          parameters=tool.parameters, active=tool.active,
                          handler_module_path=tool.handler_module_path)
         self.original = tool
         self.allowed = allowed
         self.snapshot = snapshot
+        self.authorize = authorize
 
     async def call(self, context, **kwargs):
         from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor, active_event_registry
@@ -119,7 +122,7 @@ class GuardedDispatch(FunctionTool):
                 @classmethod
                 async def _wake_main_agent_for_background_result(cls, *args, **params):
                     from .background import wake_if_authorized
-                    await wake_if_authorized(permitted, *args, **params)
+                    await wake_if_authorized(permitted, self.snapshot, self.authorize, *args, **params)
 
                 @classmethod
                 async def _do_handoff_background(cls, *args, **params):
@@ -192,11 +195,30 @@ def guarded_tool(tool, authorize, manager, snapshot):
         local._mgr = StrictPermissions(allowed)
         return local
     if isinstance(tool, HandoffTool) or tool.is_background_task:
-        return GuardedDispatch(tool, allowed, snapshot)
+        return GuardedDispatch(tool, allowed, snapshot, authorize)
     return guarded_entry(tool, allowed)
 
 
 class TopicTools(ToolSet):
+    def __init__(self, request, tools):
+        super().__init__(tools=tools)
+        self._request = request
+
+    # SDK 4.29.3 otherwise asks the provider for arguments before any
+    # authorization hook. Supply the complete schema on the first call.
+    def get_light_tool_set(self):
+        from astrbot.core.astr_main_agent_resources import TOOL_CALL_PROMPT, TOOL_CALL_PROMPT_SKILLS_LIKE_MODE
+
+        # build_main_agent appends the two-stage instruction after injection.
+        # Runner.reset calls this before copying the prompt to its messages.
+        prefix, marker, suffix = self._request.system_prompt.rpartition("\n" + TOOL_CALL_PROMPT_SKILLS_LIKE_MODE)
+        if marker:
+            self._request.system_prompt = prefix + "\n" + TOOL_CALL_PROMPT + suffix
+        return ToolSet(tools=[tool for tool in self.tools if tool.active])
+
+    def get_param_only_tool_set(self):
+        return ToolSet()
+
     def __bool__(self):
         # In skills_like mode a falsy set skips SDK message initialization.
         return True

@@ -908,6 +908,7 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[-1]['recent_messages'], history[-20:])
 
     async def test_tool_loop_cannot_write_memory_from_revoked_topic_context(self):
+        from astrbot.core.astr_main_agent_resources import TOOL_CALL_PROMPT, TOOL_CALL_PROMPT_SKILLS_LIKE_MODE
         from astrbot.core.agent.hooks import BaseAgentRunHooks
         from astrbot.core.agent.run_context import ContextWrapper
         from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
@@ -916,7 +917,8 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         write = AsyncMock(return_value="synthetic write completed")
         tool = FunctionTool(name="memorize_long_term_memory", description="Synthetic write",
-                            parameters={"type": "object", "properties": {}}, handler=write)
+                            parameters={"type": "object", "properties": {"value": {"type": "string"}}},
+                            handler=write)
         shared_tools = ToolSet(tools=[tool])
 
         for mode in ("full", "skills_like"):
@@ -947,21 +949,26 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                         await self.bot.inject(event, req)
                         self.assertIn("TOPIC_DATA_JSON", req.system_prompt)
                         self.assertEqual(req.func_tool.names(), shared_tools.names())
-                    responses = 0
+                    inputs = []
+                    native_requery = mode == "skills_like" and action == "control"
+                    if mode == "skills_like":
+                        req.system_prompt += "\n" + TOOL_CALL_PROMPT_SKILLS_LIKE_MODE + "\n"
 
                     async def text_chat(**kwargs):
-                        nonlocal responses
-                        responses += 1
+                        inputs.append(str(kwargs["contexts"]))
+                        responses = len(inputs)
                         tools = kwargs["func_tool"]
                         if responses == 1:
                             self.assertEqual(tools.names(), shared_tools.names())
+                            props = tools.get_tool(tool.name).parameters["properties"]
+                            self.assertEqual("value" in props, not native_requery)
                         if responses == 1 and action == "forget":
                             await self.run_companion_forget(self.companion_for_forget())
                         if responses == 1 and action == "deny":
                             self.prefs["session_service_config"] = {"llm_enabled": False}
-                        if responses <= (2 if mode == "skills_like" else 1):
+                        if responses <= (2 if native_requery else 1):
                             return LLMResponse(role="assistant", tools_call_name=[tool.name],
-                                               tools_call_args=[{}], tools_call_ids=["synthetic-call"])
+                                               tools_call_args=[{"value": "example"}], tools_call_ids=["synthetic-call"])
                         return LLMResponse(role="assistant", completion_text="synthetic final answer")
 
                     executor = FunctionToolExecutor()
@@ -975,11 +982,16 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                     await self.bot.bind_agent_context(event, context)
                     async for _ in runner.step_until_done(max_step=4):
                         pass
-                    self.assertGreaterEqual(responses, 2)
+                    self.assertEqual(len(inputs), 3 if native_requery else 2)
+                    if mode == "skills_like":
+                        self.assertEqual(TOOL_CALL_PROMPT_SKILLS_LIKE_MODE in inputs[0], native_requery)
+                        self.assertEqual(TOOL_CALL_PROMPT in inputs[0], not native_requery)
                     if action in ("control", "valid"):
-                        write.assert_awaited_once_with(event)
+                        write.assert_awaited_once_with(event, value="example")
                     else:
                         write.assert_not_awaited()
+                        self.assertIn("synthetic topic", inputs[0])
+                        self.assertNotIn("synthetic topic", str(inputs[1:]))
                         self.assertNotIn("synthetic topic", req.system_prompt)
                         self.assertIn('"relation": "aside"', req.system_prompt)
                         self.assertNotIn("synthetic topic", str(context.messages))
@@ -1468,7 +1480,7 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.prefs["session_service_config"] = {"session_enabled": False}
                     if action == "disable_during_build":
                         raw.active = False
-                    runner = types.SimpleNamespace(step_until_done=run, get_final_llm_resp=lambda: None)
+                    runner = types.SimpleNamespace(req=kw["req"], step_until_done=run, get_final_llm_resp=lambda: None)
                     return types.SimpleNamespace(agent_runner=runner)
 
                 with patch.object(active_event_registry, "register_background_task", track), patch(
@@ -1497,6 +1509,110 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         conversation.assert_not_awaited()
                     build.assert_not_awaited()
+
+    def test_background_safety_mode_uses_sdk_persona_key(self):
+        from plugins.deepark_topic_context.background import _config
+
+        self.bot.context.get_config = lambda umo: self.native
+        for value in (None, False, True):
+            persona = {} if value is None else {"safety_mode": value, "llm_safety_mode": not value}
+            self.native["agent_runner"] = {"config": {"persona": persona}}
+            config, _ = _config(self.bot.context, self.scope, 30)
+            self.assertIs(config.llm_safety_mode, value is not False)
+
+    async def test_running_background_agent_has_one_final_send_per_topic_request(self):
+        from astrbot.core.agent.hooks import BaseAgentRunHooks
+        from astrbot.core.agent.run_context import ContextWrapper
+        from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor, active_event_registry
+        from astrbot.core.provider.func_tool_manager import FunctionToolManager
+        from astrbot.core.tools.message_tools import SendMessageToUserTool
+
+        self.bot.config["classifier_provider_id"] = ""
+        ctx = self.bot.context
+        manager = FunctionToolManager()
+        ctx.get_config = lambda umo: self.native
+        ctx.get_llm_tool_manager = lambda: manager
+        ctx.conversation_manager = Mock()
+        builtin = manager.get_builtin_tool(SendMessageToUserTool)
+        for action in ("valid", "close", "disable", "reset", "parallel", "other_session",
+                       "media", "write", "read_error", "send_failed"):
+            with self.subTest(action=action):
+                self.prefs.clear()
+                self.bot.forget(self.scope)
+                await self.observe_now(self.event("seed", "synthetic history"))
+                event = self.event("trigger", addressed=True)
+                event.role = "admin"
+                await self.observe_now(event)
+                ctx.send_message = AsyncMock(return_value=action != "send_failed")
+                write = AsyncMock(return_value="written")
+                raw = FunctionTool(name="job", description="job", is_background_task=True,
+                                   parameters={"type": "object", "properties": {}}, handler=AsyncMock(return_value="done"))
+                manager.func_list[:] = [raw]
+                req = ProviderRequest(system_prompt="persona", func_tool=ToolSet(tools=[raw]))
+                await self.bot.inject(event, req)
+                parent = ContextWrapper(context=types.SimpleNamespace(event=event, context=ctx))
+                count = 2 if action == "parallel" else 1
+                barrier = asyncio.Barrier(count)
+                jobs = []
+                calls = []
+
+                async def construct(**kw):
+                    request = kw["req"]
+                    request.func_tool.add_tool(FunctionTool(name="write", description="write",
+                                                            parameters=raw.parameters, handler=write))
+                    child = ContextWrapper(context=types.SimpleNamespace(event=kw["event"], context=ctx))
+                    runner = ToolLoopAgentRunner()
+                    first = True
+
+                    async def text_chat(**kwargs):
+                        nonlocal first
+                        calls.append(str(kwargs["contexts"]))
+                        if not first:
+                            return LLMResponse(role="assistant", completion_text="finished")
+                        first = False
+                        await barrier.wait()
+                        if action == "reset":
+                            self.bot.forget(self.scope, reset=True)
+                        elif action == "close":
+                            self.prefs["session_service_config"] = {"session_enabled": False}
+                        elif action == "read_error":
+                            permissions.side_effect = RuntimeError("unavailable")
+                        elif action != "valid":
+                            raw.active = False
+                        args = {"messages": [{"type": "plain", "text": "synthetic result"}]}
+                        if action == "other_session":
+                            args["session"] = "qq:GroupMessage:43"
+                        if action == "media":
+                            args["messages"] = [{"type": "mention_user", "mention_user_id": "123"}]
+                        name = "write" if action == "write" else builtin.name
+                        return LLMResponse(role="assistant", tools_call_name=[name, name],
+                                           tools_call_args=[args, args], tools_call_ids=["a", "b"])
+
+                    provider = types.SimpleNamespace(provider_config={}, text_chat=text_chat)
+                    await runner.reset(provider, request, child, FunctionToolExecutor(), BaseAgentRunHooks())
+                    return types.SimpleNamespace(agent_runner=runner)
+
+                with patch.object(active_event_registry, "register_background_task",
+                                  lambda owner, task: jobs.append(task)), patch(
+                    "astrbot.core.astr_main_agent._get_session_conv",
+                    return_value=types.SimpleNamespace(history="[]", token_usage=0, cid="synthetic")
+                ), patch("astrbot.core.astr_agent_tool_exec.persist_agent_history", new_callable=AsyncMock) as persist, patch(
+                    "astrbot.core.astr_main_agent.build_main_agent", side_effect=construct
+                ), patch("astrbot.core.provider.func_tool_manager.sp.global_get", return_value={}) as permissions:
+                    for _ in range(count):
+                        submitted = [r async for r in req.func_tool.get_tool("job").call(parent)]
+                        self.assertFalse(submitted[0].isError)
+                    await asyncio.wait_for(asyncio.gather(*jobs), timeout=5)
+                expected = {"valid": 2, "close": 1, "disable": 1, "parallel": 1, "send_failed": 1}
+                self.assertEqual(ctx.send_message.await_count, expected.get(action, 0))
+                for call in ctx.send_message.await_args_list:
+                    self.assertEqual(str(call.args[0]), self.scope)
+                write.assert_not_awaited()
+                self.assertEqual(len(calls), count + int(action == "valid"))
+                self.assertEqual(persist.await_count, int(action == "valid"))
+                self.assertNotIn("call", vars(builtin))
 
     async def test_revoked_response_clears_text_tools_and_chain(self):
         await self.observe_now(self.event("prior"))

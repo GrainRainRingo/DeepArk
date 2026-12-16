@@ -151,12 +151,14 @@ class DeeparkTopicContext(Star):
             permissions = await sp.global_get("tool_permissions", {})
             defaults = permissions.get("_default", {})
             if not isinstance(defaults, dict):
-                return False
+                return None
             role = defaults[name] if name in defaults else manager._default_permission(name)
+            if role not in ("admin", "member"):
+                return None
             return role == "member" or (role == "admin" and event.is_admin())
         except Exception as exc:
             logger.warning("tool permission unavailable: %s", type(exc).__name__)
-            return False
+            return None
 
     def owner_allowed(self, event, owner, disabled):
         if owner is None:
@@ -530,12 +532,18 @@ class DeeparkTopicContext(Star):
                     live_service, live_plugins, live_permissions = self.preference_versions(scope)
                     if service is not live_service or plugins is not live_plugins or not self.group_allowed(event):
                         disabled = None
-                    elif permissions is not live_permissions or current_manager() is not manager:
+                    elif granted is not None and (permissions is not live_permissions or current_manager() is not manager):
                         granted = False
             except Exception as exc:
                 logger.warning("topic tool authorization unavailable: %s", type(exc).__name__)
+                snapshot.final_send_available = False
                 disabled = None
+            if granted is None:
+                # A failed permission read is not a confirmed revocation.
+                snapshot.final_send_available = False
+                granted = False
             if disabled is None and self.matches_epoch(scope, token):
+                snapshot.session_revoked = True
                 self.forget(scope)
             if disabled is None or not snapshot.valid or not self.matches_epoch(scope, token):
                 snapshot.invalidate()
@@ -546,7 +554,7 @@ class DeeparkTopicContext(Star):
         # appending history so a setup failure cannot expose it unguarded.
         tools = req.func_tool.tools if req.func_tool is not None else []
         manager = current_manager() if tools else None
-        req.func_tool = TopicTools(tools=[guarded_tool(tool, can_execute, manager, snapshot) for tool in tools])
+        req.func_tool = TopicTools(req, [guarded_tool(tool, can_execute, manager, snapshot) for tool in tools])
         req.system_prompt = (req.system_prompt or "") + block
         state.requests.add(snapshot)
         event.set_extra("deepark_topic_injected",req)

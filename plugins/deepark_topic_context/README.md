@@ -109,16 +109,27 @@ versions and requires the same active registration and plugin owner.
 MCP tools require a live registry match even when they have no plugin module.
 Tool denial still runs the session check so withdrawn history is scrubbed
 before the tool loop submits its result to the model.
+For requests enriched with topic history, `skills_like` supplies the full
+tool schema and matching instructions on the first call. This can increase
+prompt size but avoids the SDK's unguarded parameter lookup. Requests without
+topic history retain the configured schema mode.
 Revalidate the private `_PermissionGuardedTool`, SharedPreferences overlay and
 background executor interfaces when upgrading AstrBot. Background jobs are
 checked at dispatch, entry, before and after conversation lookup, after
-agent construction and before saving history. The local background adapter
-only handles jobs submitted with topic history. A rejected job
-cannot resume by passing old arguments to a new agent. A failed permission lookup denies
-the call. Reset or detected revocation replaces the injected block in the
-request and bound SDK system message with an empty withdrawn aside. The old
-reply is suppressed. This cannot recall data already sent to a provider or
-undo a running tool. Review allowed write tools before rollout.
+agent construction, at background tool invocation and before saving history.
+The adapter uses the SDK persona's `safety_mode` setting. A rejected job
+cannot start a new agent with old arguments. Reset or detected session
+revocation replaces the injected block in the request and bound SDK system
+message with an empty withdrawn aside. The foreground reply is suppressed.
+
+If a running background agent detects session or source tool revocation at
+send time, it may attempt **one plain-text send to the original session**.
+Concurrent jobs from the same topic request share the allowance. A failed
+send consumes it. The message can include previously authorized content.
+Reset, explicit cancellation, deletion and permission read failures block
+this exception. No other tools or history save are allowed after revocation.
+This cannot recall data already sent to a provider or undo a running tool.
+Review allowed write tools and this final-send policy before rollout.
 When the current message is the only available context, the plugin skips
 enrichment and preserves the configured tools.
 Other plugins and SDK tool-call histories retain their own context ownership; this
