@@ -1,7 +1,7 @@
-# DeepArk Topic Context v0.1.0
+# DeepArk Topic Context v0.2.0
 
-Status: v0.1.0 was released to production on 2026-11-30 from `554f84c` and
-is in use. Production configuration controls activation and authorized groups.
+Status: v0.2.0 is pending review. See docs/OPERATIONS.md for the deployed version.
+Production configuration controls activation and authorized groups.
 Target: AstrBot 4.29.3 / Python 3.12.15.
 
 ## Behavior
@@ -73,7 +73,7 @@ preprocessing finishes after newer messages were classified stays as context. Co
 evaluates the triggering image description with the same participation rules
 and quotas as text. Requests with only the current image use AstrBot's native
 image handling and configured tools. Requests enriched with topic history use
-the topic plugin's read-only tool set.
+the same execution checks as text requests.
 
 The configured vision provider receives the image itself. Captions screened as
 sensitive before recognition are not submitted. The plugin screens returned
@@ -100,8 +100,36 @@ and removes duplicate companion human-history injection when a topic snapshot is
 available. Without the new plugin, without an established topic, or on bridge
 failure, the original companion path remains. It does not alter companion budgets,
 permission gates, bot-reply freshness checks, output checks, or outbound transport.
-Requests enriched by the topic plugin have an empty tool set so withdrawn
-topic context cannot reach a write-capable tool through the SDK loop.
+Enriched requests retain the tools already granted by AstrBot and companion.
+Request-local copies check the topic epoch and effective group and session
+permissions before invoking a handler, MCP call or dispatch. Both persona
+allowlists and the default SDK proxy use a strict reader for registered tools.
+It verifies the admin policy before and after session reads, checks preference
+versions and requires the same active registration and plugin owner.
+MCP tools require a live registry match even when they have no plugin module.
+Tool denial still runs the session check so withdrawn history is scrubbed
+before the tool loop submits its result to the model.
+For requests enriched with topic history, `skills_like` supplies the full
+tool schema and matching instructions on the first call. This can increase
+prompt size but avoids the SDK's unguarded parameter lookup. Requests without
+topic history retain the configured schema mode.
+Revalidate the private `_PermissionGuardedTool`, SharedPreferences overlay and
+background executor interfaces when upgrading AstrBot. Background jobs are
+checked at dispatch, entry, before and after conversation lookup, after
+agent construction, at background tool invocation and before saving history.
+The adapter uses the SDK persona's `safety_mode` setting. A rejected job
+cannot start a new agent with old arguments. Reset or detected session
+revocation replaces the injected block in the request and bound SDK system
+message with an empty withdrawn aside. The foreground reply is suppressed.
+
+If a running background agent detects session or source tool revocation at
+send time, it may attempt **one plain-text send to the original session**.
+Concurrent jobs from the same topic request share the allowance. A failed
+send consumes it. The message can include previously authorized content.
+Reset, explicit cancellation, deletion and permission read failures block
+this exception. No other tools or history save are allowed after revocation.
+This cannot recall data already sent to a provider or undo a running tool.
+Review allowed write tools and this final-send policy before rollout.
 When the current message is the only available context, the plugin skips
 enrichment and preserves the configured tools.
 Other plugins and SDK tool-call histories retain their own context ownership; this

@@ -3,6 +3,14 @@ import unittest
 from plugins.deepark_topic_context.core import ProbeSchedule, TopicState, TopicStore
 
 class TopicTests(unittest.TestCase):
+    def test_same_tick_messages_keep_arrival_order_with_addressed_priority(self):
+        state = TopicState(10)
+        for mid in ("first", "second", "third"):
+            state.observe(mid, "user", mid, 10)
+        data = state.context(10, "third")
+        self.assertEqual([row["id"] for row in data["messages"]], ["first", "second", "third"])
+        self.assertEqual(data["messages"][-1]["relation"], "addressed")
+
     def add(self,s,i,topic="game",relation="main",user="a",at=None,text=None):
         now=i if at is None else at
         s.observe(str(i),user,text or "synthetic message "+str(i),now)
