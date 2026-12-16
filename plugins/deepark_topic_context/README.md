@@ -102,8 +102,12 @@ failure, the original companion path remains. It does not alter companion budget
 permission gates, bot-reply freshness checks, output checks, or outbound transport.
 Enriched requests retain the tools already granted by AstrBot and companion.
 Request-local copies check the topic epoch and effective group and session
-permissions before invoking a handler, MCP call or dispatch. Background jobs
-and handoffs are checked at dispatch. An authorization lookup failure denies
+permissions before invoking a handler, MCP call or dispatch. For the SDK's
+default plugin tools this check runs inside the permission proxy, after SDK
+authorization. It checks the original tool and its owner at execution time.
+Revalidate the private `_PermissionGuardedTool` and SharedPreferences overlay
+interfaces when upgrading AstrBot. Background jobs are checked at dispatch and
+handler entry. Handoffs are checked at dispatch. A failed topic permission lookup denies
 the call. Reset or detected revocation replaces the injected block in the
 request and bound SDK system message with an empty withdrawn aside. The old
 reply is suppressed. This cannot recall data already sent to a provider or

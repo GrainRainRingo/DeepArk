@@ -8,6 +8,8 @@ from mcp.types import CallToolResult, TextContent
 
 from astrbot.core.agent.handoff import HandoffTool
 from astrbot.core.agent.tool import FunctionTool, ToolSet
+from astrbot.core.provider.func_tool_manager import _PermissionGuardedTool
+from astrbot.core.star.star import star_map
 
 
 REDACTED = (
@@ -90,14 +92,17 @@ class GuardedDispatch(FunctionTool):
             # decorator parameter filtering before delegating.
             props = self.parameters.get("properties", {})
             kwargs = {k: v for k, v in kwargs.items() if k in props}
-        async with aclosing(FunctionToolExecutor.execute(self.original, context, **kwargs)) as results:
+        # Background jobs start in a different task. Check again on entry
+        # in case the session was revoked after submission but before startup.
+        target = self.original
+        if target.is_background_task and not isinstance(target, HandoffTool):
+            target = guarded_entry(target, self.allowed)
+        async with aclosing(FunctionToolExecutor.execute(target, context, **kwargs)) as results:
             async for result in results:
                 yield result
 
 
-def guarded_tool(tool, allowed):
-    if isinstance(tool, HandoffTool) or tool.is_background_task:
-        return GuardedDispatch(tool, allowed)
+def guarded_entry(tool, allowed):
     local = copy(tool)
     if tool.handler:
         local.handler = guarded_callable(tool.handler, allowed)
@@ -106,6 +111,35 @@ def guarded_tool(tool, allowed):
     elif hasattr(tool, "run"):
         local.run = guarded_callable(tool.run, allowed)
     return local
+
+
+def guarded_tool(tool, authorize):
+    # AstrBot 4.29.3's default tool set has a second async authorization
+    # boundary inside call(). Keep that check and guard its actual delegate.
+    proxy = isinstance(tool, _PermissionGuardedTool)
+    target = tool._wrapped if proxy else tool
+    module = target.handler_module_path
+    owner = star_map.get(module) if module else None
+
+    async def allowed():
+        if not await authorize(owner):
+            return False
+        # Synchronous checks only from here to the underlying entry point.
+        if not tool.active or not target.active or target.handler_module_path != module:
+            return False
+        if module and (owner is None or star_map.get(module) is not owner or not getattr(owner, "activated", False)):
+            return False
+        if proxy and (tool._wrapped is not target or tool._mgr.get_func(tool.name) is not target):
+            return False
+        return True
+
+    if proxy:
+        local = copy(tool)
+        local._wrapped = guarded_entry(target, allowed)
+        return local
+    if isinstance(tool, HandoffTool) or tool.is_background_task:
+        return GuardedDispatch(tool, allowed)
+    return guarded_entry(tool, allowed)
 
 
 class TopicTools(ToolSet):

@@ -105,15 +105,52 @@ class DeeparkTopicContext(Star):
         if not ({scope,str(event.get_group_id())}&whitelist): return False
         return bool(cfg.get("provider_settings",{}).get("enable",True))
 
-    async def allowed(self,event):
+    @staticmethod
+    def preference_versions(scope):
+        # AstrBot 4.29.3 replaces overlay entries on each write, before
+        # persistence. Keep references (not ids) across the async reads so
+        # a write to either key, even a disable/re-enable, invalidates them.
+        with sp._cache_lock:
+            return tuple(sp._cache.get(("umo", scope, key)) for key in (
+                "session_service_config", "session_plugin_config",
+            ))
+
+    async def session_access(self, event):
+        """Return disabled plugin names from one stable read, or None on denial."""
         if not self.group_allowed(event):
-            return False
+            return None
         scope = event.unified_msg_origin
-        service=await sp.get_async(scope="umo",scope_id=scope,key="session_service_config",default={}) or {}
-        prefs=await sp.get_async(scope="umo",scope_id=scope,key="session_plugin_config",default={}) or {}
-        return self.group_allowed(event) and not (
-                    service.get("session_enabled") is False or service.get("llm_enabled") is False or
-                    "deepark_topic_context" in prefs.get(scope,{}).get("disabled_plugins",[]))
+        before = self.preference_versions(scope)
+
+        async def service_enabled():
+            config = await sp.get_async(scope="umo", scope_id=scope, key="session_service_config", default={}) or {}
+            return config.get("session_enabled") is not False and config.get("llm_enabled") is not False
+
+        if not await service_enabled():
+            return None
+        prefs = await sp.get_async(scope="umo", scope_id=scope, key="session_plugin_config", default={}) or {}
+        disabled = frozenset(prefs.get(scope, {}).get("disabled_plugins", []))
+        # A cold get_async may yield for a database read on either key.
+        if "deepark_topic_context" in disabled or not await service_enabled():
+            return None
+        after = self.preference_versions(scope)
+        if any(old is not new for old, new in zip(before, after)) or not self.group_allowed(event):
+            return None
+        return disabled
+
+    async def allowed(self, event):
+        return await self.session_access(event) is not None
+
+    def owner_allowed(self, event, owner, disabled):
+        if owner is None:
+            return True  # Tools with a missing declared owner are rejected by guarded_tool.
+        if owner.name in disabled:
+            return False
+        plugins = self.context.get_config(event.unified_msg_origin).get("plugin_set", ["*"])
+        return getattr(owner, "reserved", False) or (
+            ("*" in plugins or owner.name in plugins)
+            and (event.plugins_name is None or owner.name in event.plugins_name)
+        )
 
     def prune_deferred(self):
         for scope, (state, epoch, task) in list(self.deferred.items()):
@@ -454,21 +491,21 @@ class DeeparkTopicContext(Star):
         token = (state, state.epoch)
         scope = event.unified_msg_origin
 
-        async def can_execute():
+        async def can_execute(owner):
             if not snapshot.valid or not self.matches_epoch(scope, token):
                 snapshot.invalidate()
                 return False
             try:
-                authorized = await self.allowed(event)
+                disabled = await self.session_access(event)
             except Exception as exc:
                 logger.warning("topic tool authorization unavailable: %s", type(exc).__name__)
-                authorized = False
-            if not authorized and self.matches_epoch(scope, token):
+                disabled = None
+            if disabled is None and self.matches_epoch(scope, token):
                 self.forget(scope)
-            if not authorized or not snapshot.valid or not self.matches_epoch(scope, token):
+            if disabled is None or not snapshot.valid or not self.matches_epoch(scope, token):
                 snapshot.invalidate()
                 return False
-            return True
+            return self.owner_allowed(event, owner, disabled)
 
         # Wrap only tools already granted to this request. Do this before
         # appending history so a setup failure cannot expose it unguarded.
