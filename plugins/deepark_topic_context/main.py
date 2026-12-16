@@ -109,18 +109,20 @@ class DeeparkTopicContext(Star):
     def preference_versions(scope):
         # AstrBot 4.29.3 replaces overlay entries on each write, before
         # persistence. Keep references (not ids) across the async reads so
-        # a write to either key, even a disable/re-enable, invalidates them.
+        # a concurrent write, even a disable/re-enable, invalidates them.
         with sp._cache_lock:
-            return tuple(sp._cache.get(("umo", scope, key)) for key in (
-                "session_service_config", "session_plugin_config",
-            ))
+            return (
+                sp._cache.get(("umo", scope, "session_service_config")),
+                sp._cache.get(("umo", scope, "session_plugin_config")),
+                sp._cache.get(("global", "global", "tool_permissions")),
+            )
 
     async def session_access(self, event):
         """Return disabled plugin names from one stable read, or None on denial."""
         if not self.group_allowed(event):
             return None
         scope = event.unified_msg_origin
-        before = self.preference_versions(scope)
+        service, plugins, _ = self.preference_versions(scope)
 
         async def service_enabled():
             config = await sp.get_async(scope="umo", scope_id=scope, key="session_service_config", default={}) or {}
@@ -133,13 +135,28 @@ class DeeparkTopicContext(Star):
         # A cold get_async may yield for a database read on either key.
         if "deepark_topic_context" in disabled or not await service_enabled():
             return None
-        after = self.preference_versions(scope)
-        if any(old is not new for old, new in zip(before, after)) or not self.group_allowed(event):
+        live_service, live_plugins, _ = self.preference_versions(scope)
+        if service is not live_service or plugins is not live_plugins or not self.group_allowed(event):
             return None
         return disabled
 
     async def allowed(self, event):
         return await self.session_access(event) is not None
+
+    @staticmethod
+    async def tool_allowed(event, manager, name):
+        # Match the 4.29.3 dashboard's _default policy for registered tools.
+        # Missing overrides use the SDK default. Failed/malformed reads do not.
+        try:
+            permissions = await sp.global_get("tool_permissions", {})
+            defaults = permissions.get("_default", {})
+            if not isinstance(defaults, dict):
+                return False
+            role = defaults[name] if name in defaults else manager._default_permission(name)
+            return role == "member" or (role == "admin" and event.is_admin())
+        except Exception as exc:
+            logger.warning("tool permission unavailable: %s", type(exc).__name__)
+            return False
 
     def owner_allowed(self, event, owner, disabled):
         if owner is None:
@@ -491,12 +508,28 @@ class DeeparkTopicContext(Star):
         token = (state, state.epoch)
         scope = event.unified_msg_origin
 
-        async def can_execute(owner):
+        def current_manager():
+            getter = getattr(self.context, "get_llm_tool_manager", None)
+            return getter() if getter is not None else None
+
+        async def can_execute(owner, manager, name):
             if not snapshot.valid or not self.matches_epoch(scope, token):
                 snapshot.invalidate()
                 return False
             try:
+                if manager is not None:
+                    service, plugins, permissions = self.preference_versions(scope)
+                    if not await self.tool_allowed(event, manager, name):
+                        return False
                 disabled = await self.session_access(event)
+                if disabled is not None and manager is not None:
+                    if not await self.tool_allowed(event, manager, name):
+                        return False
+                    live_service, live_plugins, live_permissions = self.preference_versions(scope)
+                    if service is not live_service or plugins is not live_plugins or not self.group_allowed(event):
+                        disabled = None
+                    elif permissions is not live_permissions or current_manager() is not manager:
+                        return False
             except Exception as exc:
                 logger.warning("topic tool authorization unavailable: %s", type(exc).__name__)
                 disabled = None
@@ -510,7 +543,8 @@ class DeeparkTopicContext(Star):
         # Wrap only tools already granted to this request. Do this before
         # appending history so a setup failure cannot expose it unguarded.
         tools = req.func_tool.tools if req.func_tool is not None else []
-        req.func_tool = TopicTools(tools=[guarded_tool(tool, can_execute) for tool in tools])
+        manager = current_manager() if tools else None
+        req.func_tool = TopicTools(tools=[guarded_tool(tool, can_execute, manager, snapshot) for tool in tools])
         req.system_prompt = (req.system_prompt or "") + block
         state.requests.add(snapshot)
         event.set_extra("deepark_topic_injected",req)

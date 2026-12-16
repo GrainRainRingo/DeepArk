@@ -21,7 +21,7 @@ REDACTED = (
 
 def denied():
     return CallToolResult(isError=True, content=[
-        TextContent(type="text", text="Topic context expired. Do not retry this action.")
+        TextContent(type="text", text="Tool call not authorized for this request. Do not retry.")
     ])
 
 
@@ -33,6 +33,7 @@ class TopicRequest:
         self.block = block
         self.context = None
         self.valid = True
+        self.background_stop = None
 
     def bind(self, context):
         self.context = context
@@ -41,6 +42,8 @@ class TopicRequest:
 
     def invalidate(self):
         self.valid = False
+        if self.background_stop is not None:
+            self.background_stop.set()
         if isinstance(self.request.system_prompt, str):
             self.request.system_prompt = self.request.system_prompt.replace(self.block, REDACTED)
         if self.context is not None:
@@ -74,15 +77,16 @@ def guarded_callable(original, allowed):
 class GuardedDispatch(FunctionTool):
     """Handoff and background dispatch bypass the normal local handler path."""
 
-    def __init__(self, tool, allowed):
+    def __init__(self, tool, allowed, snapshot):
         super().__init__(name=tool.name, description=tool.description,
                          parameters=tool.parameters, active=tool.active,
                          handler_module_path=tool.handler_module_path)
         self.original = tool
         self.allowed = allowed
+        self.snapshot = snapshot
 
     async def call(self, context, **kwargs):
-        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor, active_event_registry
 
         if not await self.allowed():
             yield denied()
@@ -92,12 +96,39 @@ class GuardedDispatch(FunctionTool):
             # decorator parameter filtering before delegating.
             props = self.parameters.get("properties", {})
             kwargs = {k: v for k, v in kwargs.items() if k in props}
-        # Background jobs start in a different task. Check again on entry
-        # in case the session was revoked after submission but before startup.
         target = self.original
-        if target.is_background_task and not isinstance(target, HandoffTool):
-            target = guarded_entry(target, self.allowed)
-        async with aclosing(FunctionToolExecutor.execute(target, context, **kwargs)) as results:
+        executor = FunctionToolExecutor
+        handoff = isinstance(target, HandoffTool)
+        background = kwargs.get("background_task") if handoff else target.is_background_task
+        if background:
+            # SDK 4.29 wakes the main agent even on an error result. Scope the
+            # veto to this submission, never patch the shared executor.
+            self.snapshot.background_stop = active_event_registry.get_background_stop_signal(
+                context.context.event
+            )
+            rejected = False
+
+            async def permitted():
+                nonlocal rejected
+                if rejected or not await self.allowed():
+                    rejected = True
+                return not rejected
+
+            class TopicExecutor(FunctionToolExecutor):
+                @classmethod
+                async def _wake_main_agent_for_background_result(cls, *args, **params):
+                    if await permitted():
+                        await super()._wake_main_agent_for_background_result(*args, **params)
+
+                @classmethod
+                async def _do_handoff_background(cls, *args, **params):
+                    if await permitted():
+                        await super()._do_handoff_background(*args, **params)
+
+            executor = TopicExecutor
+            if not handoff:
+                target = guarded_entry(target, permitted)
+        async with aclosing(executor.execute(target, context, **kwargs)) as results:
             async for result in results:
                 yield result
 
@@ -113,32 +144,51 @@ def guarded_entry(tool, allowed):
     return local
 
 
-def guarded_tool(tool, authorize):
-    # AstrBot 4.29.3's default tool set has a second async authorization
-    # boundary inside call(). Keep that check and guard its actual delegate.
+class StrictPermissions:
+    """Request-local check for the SDK proxy, whose default reader fails open."""
+
+    def __init__(self, allowed):
+        self.allowed = allowed
+
+    async def _check_tool_permission(self, name, context):
+        return None if await self.allowed() else denied()
+
+
+def guarded_tool(tool, authorize, manager, snapshot):
     proxy = isinstance(tool, _PermissionGuardedTool)
     target = tool._wrapped if proxy else tool
+    name = target.name
     module = target.handler_module_path
     owner = star_map.get(module) if module else None
+    if proxy:
+        manager = tool._mgr
+    elif manager is not None and not module and not any(t is target for t in manager.func_list):
+        # Request-local tools and SDK builtins are not plugin registrations.
+        manager = None
 
     async def allowed():
-        if not await authorize(owner):
+        if not await authorize(owner, manager, name):
             return False
         # Synchronous checks only from here to the underlying entry point.
         if not tool.active or not target.active or target.handler_module_path != module:
             return False
-        if module and (owner is None or star_map.get(module) is not owner or not getattr(owner, "activated", False)):
+        if module and (manager is None or owner is None or star_map.get(module) is not owner
+                       or not getattr(owner, "activated", False)):
             return False
-        if proxy and (tool._wrapped is not target or tool._mgr.get_func(tool.name) is not target):
+        if proxy and tool._wrapped is not target:
+            return False
+        if target.name != name or (manager is not None and manager.get_func(name) is not target):
             return False
         return True
 
     if proxy:
         local = copy(tool)
-        local._wrapped = guarded_entry(target, allowed)
+        # Retain the SDK's handler/call/run dispatch but do not let a failed
+        # global_get silently fall back to member permission.
+        local._mgr = StrictPermissions(allowed)
         return local
     if isinstance(tool, HandoffTool) or tool.is_background_task:
-        return GuardedDispatch(tool, allowed)
+        return GuardedDispatch(tool, allowed, snapshot)
     return guarded_entry(tool, allowed)
 
 

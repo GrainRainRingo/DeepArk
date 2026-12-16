@@ -1032,6 +1032,7 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(original.handler, write)
 
     async def test_full_tool_set_checks_live_authorization_at_memory_handler(self):
+        from astrbot.api import sp
         from astrbot.core.agent.run_context import ContextWrapper
         from astrbot.core.agent.tool import FunctionTool, ToolSet
         from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
@@ -1042,7 +1043,10 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
         module = "synthetic.memory.main"
         for action in ("valid", "sdk_denied", "reset", "session_close", "inactive",
                        "disabled", "unloaded", "plugin_set", "session_plugin", "replaced",
-                       "direct_inactive", "direct_disabled"):
+                       "direct_inactive", "direct_disabled", "direct_denied", "direct_removed",
+                       "direct_admin", "admin", "direct_member", "upgrade", "direct_upgrade",
+                       "unavailable", "direct_unavailable", "first_error", "malformed",
+                       "direct_manager_replaced", "permission_rewritten", "final_read_error"):
             with self.subTest(action=action):
                 self.bot.forget(self.scope)
                 self.prefs.clear()
@@ -1053,23 +1057,40 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                                    handler=write, handler_module_path=module)
                 manager = FunctionToolManager()
                 manager.func_list.append(raw)
+                self.bot.context.get_llm_tool_manager = lambda: manager
                 direct = action.startswith("direct_")
-                tools = ToolSet(tools=[raw]) if direct else manager.get_full_tool_set()
+                tools = ToolSet(tools=[manager.get_func("save")]) if direct else manager.get_full_tool_set()
                 await self.observe_now(self.event("seed", "private history"))
                 event = self.event("question", addressed=True)
-                event.is_admin = lambda: False
+                event.is_admin = lambda: action in ("admin", "direct_admin")
                 await self.observe_now(event)
                 req = ProviderRequest(system_prompt="persona", func_tool=tools)
                 ctx = ContextWrapper(context=types.SimpleNamespace(event=event))
                 entered, resume = asyncio.Event(), asyncio.Event()
 
+                role = "admin" if action in ("sdk_denied", "direct_denied", "admin", "direct_admin") else "member"
+
                 async def permission(*args, **kwargs):
                     if action == "reset":
                         entered.set()
                         await resume.wait()
-                    return {"_default": {"save": "admin" if action == "sdk_denied" else "member"}}
+                    if (action in ("unavailable", "direct_unavailable")
+                            or (action == "first_error" and check.await_count == 1)
+                            or (action == "final_read_error" and check.await_count == 2)):
+                        raise OSError("synthetic permission read failure")
+                    if action == "malformed":
+                        return {"_default": []}
+                    return {"_default": {"save": role}}
 
                 async def read(**kwargs):
+                    nonlocal role
+                    if action in ("upgrade", "direct_upgrade") and kwargs["key"] == "session_plugin_config":
+                        role = "admin"
+                    if action == "permission_rewritten" and kwargs["key"] == "session_plugin_config":
+                        # Write then restore the same effective member role during the session read.
+                        key = ("global", "global", "tool_permissions")
+                        sp._cache[key] = {"_default": {"save": "admin"}}
+                        sp._cache[key] = {"_default": {"save": "member"}}
                     if action == "session_close" and kwargs["key"] == "session_plugin_config":
                         self.prefs["session_service_config"] = {"session_enabled": False}
                     return self.prefs.get(kwargs["key"], {}).copy()
@@ -1078,7 +1099,7 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                     tool = req.func_tool.get_tool("save")
                     return [r async for r in FunctionToolExecutor.execute(tool, ctx)]
 
-                with patch.dict(star_map, {module: owner}), patch(
+                with patch.dict(star_map, {module: owner}), patch.object(sp, "_cache", {}), patch(
                     "astrbot.core.provider.func_tool_manager.sp.global_get", side_effect=permission
                 ) as check:
                     await self.bot.inject(event, req)
@@ -1088,8 +1109,10 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                         owner.activated = False
                     elif action == "unloaded":
                         del star_map[module]
-                    elif action == "replaced":
+                    elif action in ("replaced", "direct_removed"):
                         manager.func_list.clear()
+                    elif action == "direct_manager_replaced":
+                        self.bot.context.get_llm_tool_manager = FunctionToolManager
                     elif action == "plugin_set":
                         self.native["plugin_set"] = ["deepark_topic_context"]
                     elif action == "session_plugin":
@@ -1105,13 +1128,13 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                             finally:
                                 resume.set()
                         results = await asyncio.wait_for(task, timeout=2)
-                if action == "valid":
+                if action in ("valid", "admin", "direct_admin", "direct_member"):
                     write.assert_awaited_once_with(event)
                     self.assertEqual(results[0].content[0].text, "saved")
                 else:
                     write.assert_not_awaited()
                 if action in ("valid", "sdk_denied", "reset"):
-                    check.assert_awaited_once()
+                    check.assert_awaited()
                 if action in ("reset", "session_close"):
                     self.assertFalse(self.bot.reply_is_current(event))
                     self.assertNotIn("private history", req.system_prompt)
@@ -1280,6 +1303,74 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(queued.is_background_task)
         self.assertTrue((await queued.handler(event, **params)).isError)
         original.handler.assert_not_awaited()
+
+    async def test_real_background_executor_does_not_wake_for_withdrawn_job(self):
+        from astrbot.core.agent.run_context import ContextWrapper
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from astrbot.core.astr_agent_tool_exec import active_event_registry
+        from astrbot.core.provider.func_tool_manager import FunctionToolManager
+
+        self.bot.config["classifier_provider_id"] = ""
+        manager = FunctionToolManager()
+        self.bot.context.get_config = lambda umo: self.native
+        self.bot.context.get_llm_tool_manager = lambda: manager
+        for action in ("valid", "reset_before_entry", "reset_during_handler", "reset_during_wake", "disabled"):
+            with self.subTest(action=action):
+                self.bot.forget(self.scope)
+                await self.observe_now(self.event("seed", "earlier discussion"))
+                event = self.event("trigger", addressed=True)
+                event.role = "member"
+                await self.observe_now(event)
+
+                async def work(event, **kwargs):
+                    if action == "reset_during_handler":
+                        self.bot.forget(self.scope, reset=True)
+                    return "done"
+
+                handler = AsyncMock(side_effect=work)
+                raw = FunctionTool(name="job", description="job", is_background_task=True, handler=handler,
+                                   parameters={"type": "object", "properties": {"name": {"type": "string"}}})
+                manager.func_list[:] = [raw]
+                req = ProviderRequest(system_prompt="persona", func_tool=ToolSet(tools=[manager.get_func("job")]))
+                await self.bot.inject(event, req)
+                tool = req.func_tool.get_tool("job")
+                ctx = ContextWrapper(context=types.SimpleNamespace(event=event, context=self.bot.context))
+                jobs = []
+
+                def track(owner, task):
+                    jobs.append(task)
+                    if action == "reset_before_entry":
+                        self.bot.forget(self.scope, reset=True)
+                    if action == "disabled":
+                        raw.active = False
+
+                async def lookup(**kw):
+                    if action == "reset_during_wake":
+                        self.bot.forget(self.scope, reset=True)
+                    return types.SimpleNamespace(history="[]")
+
+                with patch.object(active_event_registry, "register_background_task", track), patch(
+                    "astrbot.core.astr_main_agent._get_session_conv", side_effect=lookup
+                ) as conversation, patch(
+                    "astrbot.core.astr_main_agent.build_main_agent", return_value=None
+                ) as build, patch("astrbot.core.provider.func_tool_manager.sp.global_get", return_value={}):
+                    submitted = [r async for r in tool.call(ctx, name="synthetic old argument")]
+                    self.assertFalse(submitted[0].isError)
+                    self.assertEqual(len(jobs), 1)
+                    await asyncio.wait_for(jobs[0], timeout=2)
+                if action in ("valid", "reset_during_handler", "reset_during_wake"):
+                    handler.assert_awaited_once()
+                else:
+                    handler.assert_not_awaited()
+                if action == "valid":
+                    build.assert_awaited_once()
+                    self.assertIn("synthetic old argument", build.await_args.kwargs["req"].system_prompt)
+                else:
+                    if action == "reset_during_wake":
+                        conversation.assert_awaited_once()
+                    else:
+                        conversation.assert_not_awaited()
+                    build.assert_not_awaited()
 
     async def test_revoked_response_clears_text_tools_and_chain(self):
         await self.observe_now(self.event("prior"))
