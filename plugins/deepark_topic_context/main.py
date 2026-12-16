@@ -516,20 +516,22 @@ class DeeparkTopicContext(Star):
             if not snapshot.valid or not self.matches_epoch(scope, token):
                 snapshot.invalidate()
                 return False
+            # A denied tool still returns to the model loop. Always resolve
+            # session revocation before returning any tool-only decision.
+            granted = True
             try:
                 if manager is not None:
                     service, plugins, permissions = self.preference_versions(scope)
-                    if not await self.tool_allowed(event, manager, name):
-                        return False
+                    granted = await self.tool_allowed(event, manager, name)
                 disabled = await self.session_access(event)
                 if disabled is not None and manager is not None:
-                    if not await self.tool_allowed(event, manager, name):
-                        return False
+                    if granted:
+                        granted = await self.tool_allowed(event, manager, name)
                     live_service, live_plugins, live_permissions = self.preference_versions(scope)
                     if service is not live_service or plugins is not live_plugins or not self.group_allowed(event):
                         disabled = None
                     elif permissions is not live_permissions or current_manager() is not manager:
-                        return False
+                        granted = False
             except Exception as exc:
                 logger.warning("topic tool authorization unavailable: %s", type(exc).__name__)
                 disabled = None
@@ -538,7 +540,7 @@ class DeeparkTopicContext(Star):
             if disabled is None or not snapshot.valid or not self.matches_epoch(scope, token):
                 snapshot.invalidate()
                 return False
-            return self.owner_allowed(event, owner, disabled)
+            return granted and self.owner_allowed(event, owner, disabled)
 
         # Wrap only tools already granted to this request. Do this before
         # appending history so a setup failure cannot expose it unguarded.

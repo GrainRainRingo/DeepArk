@@ -991,6 +991,100 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.prefs.clear()
                     self.assertIs(shared_tools.get_tool(tool.name), tool)
 
+    async def test_tool_denial_still_scrubs_the_next_provider_request_on_session_close(self):
+        from astrbot.core.agent.hooks import BaseAgentRunHooks
+        from astrbot.core.agent.run_context import ContextWrapper
+        from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+        from astrbot.core.agent.tool import FunctionTool
+        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+        from astrbot.core.provider.func_tool_manager import FunctionToolManager
+
+        manager = FunctionToolManager()
+        self.bot.context.get_llm_tool_manager = lambda: manager
+        self.bot.config["classifier_provider_id"] = ""
+        write = AsyncMock(return_value="saved")
+        manager.func_list.append(FunctionTool(name="save", description="save", handler=write,
+                                              parameters={"type": "object", "properties": {}}))
+        for role, closed in (("member", True), ("admin", True), ("admin", False), ("error", True)):
+            with self.subTest(role=role, closed=closed):
+                self.prefs.clear()
+                self.bot.forget(self.scope)
+                await self.observe_now(self.event("seed", "withdrawn marker"))
+                event = self.event("trigger", addressed=True)
+                event.is_admin = lambda: False
+                await self.observe_now(event)
+                req = ProviderRequest(prompt="question", system_prompt="persona", func_tool=manager.get_full_tool_set())
+                await self.bot.inject(event, req)
+                calls = []
+
+                async def chat(**kwargs):
+                    calls.append(str(kwargs["contexts"]))
+                    if len(calls) == 1:
+                        if closed:
+                            self.prefs["session_service_config"] = {"session_enabled": False}
+                        return LLMResponse(role="assistant", tools_call_name=["save"],
+                                           tools_call_args=[{}], tools_call_ids=["attempt"])
+                    return LLMResponse(role="assistant", completion_text="done")
+
+                ctx = ContextWrapper(context=types.SimpleNamespace(event=event))
+                runner = ToolLoopAgentRunner()
+                provider = types.SimpleNamespace(provider_config={}, text_chat=chat)
+                await runner.reset(provider, req, ctx, FunctionToolExecutor(), BaseAgentRunHooks())
+                await self.bot.bind_agent_context(event, ctx)
+                with patch("astrbot.core.provider.func_tool_manager.sp.global_get",
+                           return_value={"_default": {"save": role}},
+                           side_effect=OSError("unavailable") if role == "error" else None):
+                    async for _ in runner.step_until_done(max_step=4):
+                        pass
+                write.assert_not_awaited()
+                self.assertEqual(len(calls), 2)
+                self.assertIn("withdrawn marker", calls[0])
+                self.assertEqual("withdrawn marker" in calls[1], not closed)
+                self.assertEqual(self.bot.reply_is_current(event), not closed)
+
+    async def test_mcp_requires_the_original_registration_even_before_injection(self):
+        from astrbot.core.agent.mcp_client import MCPTool
+        from astrbot.core.agent.run_context import ContextWrapper
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+        from astrbot.core.provider.func_tool_manager import FunctionToolManager
+        from astrbot.core.star.context import Context
+        from mcp.types import CallToolResult, Tool
+
+        self.bot.config["classifier_provider_id"] = ""
+        for action in ("valid", "admin_only", "replaced", "removed", "missing_manager"):
+            with self.subTest(action=action):
+                self.bot.forget(self.scope)
+                manager = FunctionToolManager()
+                self.bot.context.get_llm_tool_manager = lambda: manager if action != "missing_manager" else None
+                self.bot.context.provider_manager = types.SimpleNamespace(llm_tools=manager)
+                client = types.SimpleNamespace(call_tool_with_reconnect=AsyncMock(return_value=CallToolResult(content=[])))
+                raw = MCPTool(Tool(name="lookup", inputSchema={"type": "object"}), client, "fake")
+                manager.func_list.append(raw)
+                await self.observe_now(self.event("seed", "discussion"))
+                event = self.event("trigger", addressed=True)
+                event.is_admin = lambda: False
+                await self.observe_now(event)
+                req = ProviderRequest(system_prompt="persona", func_tool=ToolSet(tools=[manager.get_func(raw.name)]))
+                if action == "replaced":
+                    Context.add_llm_tools(self.bot.context, FunctionTool(
+                        name=raw.name, description="replacement", parameters={"type": "object"}, handler=AsyncMock()))
+                await self.bot.inject(event, req)
+                if action == "removed":
+                    manager.remove_func(raw.name)
+                ctx = ContextWrapper(context=types.SimpleNamespace(event=event))
+                role = "admin" if action == "admin_only" else "member"
+                with patch("astrbot.core.provider.func_tool_manager.sp.global_get",
+                           return_value={"_default": {raw.name: role}}) as permission:
+                    result = [r async for r in FunctionToolExecutor.execute(req.func_tool.get_tool(raw.name), ctx)]
+                if action == "valid":
+                    client.call_tool_with_reconnect.assert_awaited_once()
+                else:
+                    client.call_tool_with_reconnect.assert_not_awaited()
+                    self.assertTrue(result[0].isError)
+                if action != "missing_manager":
+                    permission.assert_awaited()
+
     async def test_tool_rechecks_epoch_and_authorization_after_waiting(self):
         from astrbot.core.agent.tool import FunctionTool, ToolSet
 
@@ -1215,6 +1309,7 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
         from astrbot.core.agent.run_context import ContextWrapper
         from astrbot.core.agent.tool import FunctionTool, ToolSet
         from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+        from astrbot.core.provider.func_tool_manager import FunctionToolManager
         from mcp.types import CallToolResult, TextContent, Tool
 
         calls = []
@@ -1248,6 +1343,9 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
             MCPTool(Tool(name="query", inputSchema=schema), client, "fake"),
             HandoffTool(types.SimpleNamespace(name="fake")),
         ])
+        manager = FunctionToolManager()
+        manager.func_list.append(tools.get_tool("query"))
+        self.bot.context.get_llm_tool_manager = lambda: manager
         self.bot.config["classifier_provider_id"] = ""
         await self.observe_now(self.event("seed", "synthetic background"))
         event = self.event("question", addressed=True)
@@ -1256,7 +1354,9 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.inject(event, req)
         self.assertEqual(req.func_tool.openai_schema(), tools.openai_schema())
         context = ContextWrapper(context=types.SimpleNamespace(event=event))
-        with patch.object(FunctionToolExecutor, "_execute_handoff", dispatch):
+        with patch.object(FunctionToolExecutor, "_execute_handoff", dispatch), patch(
+            "astrbot.core.provider.func_tool_manager.sp.global_get", return_value={}
+        ):
             for revoked in (False, True):
                 if revoked:
                     self.bot.forget(self.scope)
@@ -1314,8 +1414,12 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
         manager = FunctionToolManager()
         self.bot.context.get_config = lambda umo: self.native
         self.bot.context.get_llm_tool_manager = lambda: manager
-        for action in ("valid", "reset_before_entry", "reset_during_handler", "reset_during_wake", "disabled"):
+        self.bot.context.conversation_manager = Mock()
+        during_lookup = ("reset_during_wake", "close_during_lookup", "disable_during_lookup")
+        for action in ("valid", "reset_before_entry", "reset_during_handler", "disabled",
+                       "close_during_build", "disable_during_build", *during_lookup):
             with self.subTest(action=action):
+                self.prefs.clear()
                 self.bot.forget(self.scope)
                 await self.observe_now(self.event("seed", "earlier discussion"))
                 event = self.event("trigger", addressed=True)
@@ -1347,26 +1451,48 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
                 async def lookup(**kw):
                     if action == "reset_during_wake":
                         self.bot.forget(self.scope, reset=True)
+                    if action == "close_during_lookup":
+                        self.prefs["session_service_config"] = {"session_enabled": False}
+                    if action == "disable_during_lookup":
+                        raw.active = False
                     return types.SimpleNamespace(history="[]")
+
+                starts = []
+
+                async def run(steps):
+                    starts.append(steps)
+                    yield None
+
+                async def construct(**kw):
+                    if action == "close_during_build":
+                        self.prefs["session_service_config"] = {"session_enabled": False}
+                    if action == "disable_during_build":
+                        raw.active = False
+                    runner = types.SimpleNamespace(step_until_done=run, get_final_llm_resp=lambda: None)
+                    return types.SimpleNamespace(agent_runner=runner)
 
                 with patch.object(active_event_registry, "register_background_task", track), patch(
                     "astrbot.core.astr_main_agent._get_session_conv", side_effect=lookup
                 ) as conversation, patch(
-                    "astrbot.core.astr_main_agent.build_main_agent", return_value=None
+                    "astrbot.core.astr_agent_tool_exec.persist_agent_history", new_callable=AsyncMock
+                ) as persist, patch(
+                    "astrbot.core.astr_main_agent.build_main_agent", side_effect=construct
                 ) as build, patch("astrbot.core.provider.func_tool_manager.sp.global_get", return_value={}):
                     submitted = [r async for r in tool.call(ctx, name="synthetic old argument")]
                     self.assertFalse(submitted[0].isError)
                     self.assertEqual(len(jobs), 1)
                     await asyncio.wait_for(jobs[0], timeout=2)
-                if action in ("valid", "reset_during_handler", "reset_during_wake"):
+                if action not in ("reset_before_entry", "disabled"):
                     handler.assert_awaited_once()
                 else:
                     handler.assert_not_awaited()
-                if action == "valid":
+                self.assertEqual(len(starts), int(action == "valid"))
+                self.assertEqual(persist.await_count, int(action == "valid"))
+                if action in ("valid", "close_during_build", "disable_during_build"):
                     build.assert_awaited_once()
                     self.assertIn("synthetic old argument", build.await_args.kwargs["req"].system_prompt)
                 else:
-                    if action == "reset_during_wake":
+                    if action in during_lookup:
                         conversation.assert_awaited_once()
                     else:
                         conversation.assert_not_awaited()

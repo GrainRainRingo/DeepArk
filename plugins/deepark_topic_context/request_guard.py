@@ -7,6 +7,7 @@ import inspect
 from mcp.types import CallToolResult, TextContent
 
 from astrbot.core.agent.handoff import HandoffTool
+from astrbot.core.agent.mcp_client import MCPTool
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.provider.func_tool_manager import _PermissionGuardedTool
 from astrbot.core.star.star import star_map
@@ -117,8 +118,8 @@ class GuardedDispatch(FunctionTool):
             class TopicExecutor(FunctionToolExecutor):
                 @classmethod
                 async def _wake_main_agent_for_background_result(cls, *args, **params):
-                    if await permitted():
-                        await super()._wake_main_agent_for_background_result(*args, **params)
+                    from .background import wake_if_authorized
+                    await wake_if_authorized(permitted, *args, **params)
 
                 @classmethod
                 async def _do_handoff_background(cls, *args, **params):
@@ -160,9 +161,10 @@ def guarded_tool(tool, authorize, manager, snapshot):
     name = target.name
     module = target.handler_module_path
     owner = star_map.get(module) if module else None
+    registered = proxy or isinstance(target, MCPTool) or bool(module)
     if proxy:
         manager = tool._mgr
-    elif manager is not None and not module and not any(t is target for t in manager.func_list):
+    elif manager is not None and not registered and not any(t is target for t in manager.func_list):
         # Request-local tools and SDK builtins are not plugin registrations.
         manager = None
 
@@ -170,9 +172,11 @@ def guarded_tool(tool, authorize, manager, snapshot):
         if not await authorize(owner, manager, name):
             return False
         # Synchronous checks only from here to the underlying entry point.
+        if registered and manager is None:
+            return False
         if not tool.active or not target.active or target.handler_module_path != module:
             return False
-        if module and (manager is None or owner is None or star_map.get(module) is not owner
+        if module and (owner is None or star_map.get(module) is not owner
                        or not getattr(owner, "activated", False)):
             return False
         if proxy and tool._wrapped is not target:

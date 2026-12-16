@@ -106,9 +106,14 @@ permissions before invoking a handler, MCP call or dispatch. Both persona
 allowlists and the default SDK proxy use a strict reader for registered tools.
 It verifies the admin policy before and after session reads, checks preference
 versions and requires the same active registration and plugin owner.
+MCP tools require a live registry match even when they have no plugin module.
+Tool denial still runs the session check so withdrawn history is scrubbed
+before the tool loop submits its result to the model.
 Revalidate the private `_PermissionGuardedTool`, SharedPreferences overlay and
 background executor interfaces when upgrading AstrBot. Background jobs are
-checked at dispatch, entry and before waking the main agent. A rejected job
+checked at dispatch, entry, before and after conversation lookup, after
+agent construction and before saving history. The local background adapter
+only handles jobs submitted with topic history. A rejected job
 cannot resume by passing old arguments to a new agent. A failed permission lookup denies
 the call. Reset or detected revocation replaces the injected block in the
 request and bound SDK system message with an empty withdrawn aside. The old
