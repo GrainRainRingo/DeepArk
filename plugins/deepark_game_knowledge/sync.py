@@ -155,7 +155,8 @@ def refresh(catalog, interval, stop, warn, fetch=download):
             if last and not failed and time.time() - last < interval:
                 continue
             try:
-                revision, entries = loader(game, checked, version)
+                previous = "" if failed and kind == "data" else version
+                revision, entries = loader(game, checked, previous)
                 if stop.is_set():
                     return
                 catalog.publish(source, revision, entries)

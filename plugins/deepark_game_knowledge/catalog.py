@@ -24,7 +24,7 @@ def normalize(text):
 
 
 CATEGORIES = {"一技能", "二技能", "三技能", "技能", "战技", "普通攻击", "连携技", "终结技",
-              "档案", "配方", "面板", "教程", "公告", "集成战略"}
+              "基础档案", "档案", "配方", "面板", "教程", "公告", "集成战略"}
 
 
 def terms_for(query, game):
@@ -52,7 +52,7 @@ def terms_for(query, game):
         if not 1 <= level <= highest:
             raise ValueError("技能等级超出范围")
         query = query[:match.start()] + " " + query[match.end():]
-    query = re.sub(r"(连携技|战技|终结技|普通攻击|档案|配方|教程|公告|面板|(?<![一二三])技能)", r" \1 ", query)
+    query = re.sub(r"(连携技|战技|终结技|普通攻击|基础档案|档案|配方|教程|公告|面板|(?<![一二三])技能)", r" \1 ", query)
     terms = list(dict.fromkeys(query.split()))
     if panel:
         terms.append(panel)
@@ -90,6 +90,11 @@ class Catalog:
                 );
                 CREATE INDEX IF NOT EXISTS lookup ON docs(source, maximum, level);
             """)
+            # 旧库缺少档案形态标识，配方也可能含内部 ID。保留原数据直到重建成功。
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                with db:
+                    db.execute("UPDATE sources SET failed=1 WHERE source IN ('arknights_data','endfield_data')")
+                    db.execute("PRAGMA user_version=1")
 
     def state(self, source):
         with closing(sqlite3.connect(self.path)) as db:

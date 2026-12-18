@@ -1,4 +1,6 @@
+from contextlib import closing
 import json
+import sqlite3
 from pathlib import Path
 import tempfile
 import threading
@@ -41,6 +43,93 @@ class GameCatalogTests(unittest.TestCase):
         self.assertEqual(len(self.search("甲战技", "endfield")), 1)
         self.assertFalse(self.search("甲 战技"))
         self.assertEqual(self.search("测试 肉鸽")[0]["excerpt"], "效果")
+
+    def test_form_specific_profiles_do_not_merge(self):
+        def operator(job):
+            return dict(name="乙", profession=job, rarity="TIER_5", description="", phases=[], skills=[])
+
+        shared = dict(storyText="共享资料", patchIdList=["char_1", "char_2"])
+        medic = dict(storyText="医疗资料", patchIdList=["char_3"])
+        data = dict(character_table={"char_1": operator("CASTER")}, skill_table={},
+                    char_patch_table={"patchChars": {"char_2": operator("WARRIOR"), "char_3": operator("MEDIC")},
+                                      "infos": {"char_1": {"tmplIds": ["char_1", "char_2", "char_3"]}}},
+                    handbook_info_table={"handbookDict": {"char_1": {"storyTextAudio": [
+                        dict(storyTitle="基础档案", stories=[shared, medic]),
+                        dict(storyTitle="客观履历", stories=[dict(storyText="原有资料")])]}}},
+                    roguelike_topic_table={"topics": {}})
+        self.db = Catalog(self.db.path.with_name("forms.sqlite"))
+        entries = list(arknights(data.__getitem__, "url"))
+        entries.append(Entry("丙 档案 档案资料一", "乙的医疗基础", "url"))
+        self.db.publish("arknights_data", "forms", entries)
+        rows = self.search("乙 基础档案")
+        self.assertEqual(len(rows), 2)
+        for job in ("术师", "近卫", "医疗"):
+            matches = self.search(f"乙 {job} 基础档案")
+            self.assertEqual(len(matches), 1)
+            self.assertIn(job, matches[0]["title"])
+            self.assertEqual(matches[0]["excerpt"], "医疗资料" if job == "医疗" else "共享资料")
+        self.assertEqual(self.search("乙 客观履历")[0]["excerpt"], "原有资料")
+        medic["patchIdList"] = ["char_unknown"]
+        with self.assertRaises(ValueError):
+            list(arknights(data.__getitem__, "url"))
+
+    def test_old_catalog_rebuilds_data_once_even_without_upstream_change(self):
+        self.db = Catalog(self.db.path.with_name("upgrade.sqlite"))
+        self.db.publish("arknights_data", "a1", [Entry("甲 档案", "旧资料", "url")])
+        self.db.publish("endfield_data", "b1", [Entry("配方 产物", "旧资料", "url")])
+        for game in ("arknights", "endfield"):
+            self.db.publish(game + "_news", "n", [Entry("公告", "正文", "url", published=1)])
+        with closing(sqlite3.connect(self.db.path)) as db:
+            db.execute("PRAGMA user_version=0")
+        self.db = Catalog(self.db.path)
+        self.assertTrue(self.search("甲")[0]["stale"])
+        self.assertFalse(self.search("公告")[0]["stale"])
+
+        def rebuild(game, fetch, previous):
+            self.assertEqual(previous, "")
+            if game == "arknights":
+                return "a1", [Entry("甲 术师 档案", "新资料", "url")]
+            return "b1", [Entry("配方 产物", "新资料", "url")]
+
+        with patch("plugins.deepark_game_knowledge.sync.game_data", side_effect=rebuild) as data:
+            warn = Mock()
+            fetch = Mock(side_effect=AssertionError("unexpected fetch"))
+            refresh(self.db, 3600, threading.Event(), warn, fetch)
+            refresh(Catalog(self.db.path), 3600, threading.Event(), warn, fetch)
+            warn.assert_not_called()
+            self.assertEqual(data.call_count, 2)
+            self.assertEqual(self.search("甲 术师")[0]["excerpt"], "新资料")
+            self.assertFalse(self.search("产物 配方", "endfield")[0]["stale"])
+
+    def test_broken_recipe_dependencies_keep_last_good_snapshot(self):
+        self.db = Catalog(self.db.path.with_name("recipes-rollback.sqlite"))
+        self.db.publish("endfield_data", "good", [Entry("配方 产物", "原料", "old")])
+        recipe = dict(machineId="m", ingredients=[dict(group=[dict(id="a", count=1)])],
+                      outcomes=[dict(group=[dict(id="b", count=1)])])
+        tables = dict(I18nTextTable_CN={"1": "原料", "2": "产物"}, CharacterTable={},
+                      CharGrowthTable={}, SkillPatchTable={}, WikiTutorialPageTable={},
+                      FactoryMachineCraftTable={"c": recipe}, FactoryBuildingTable={"m": dict(name="设备")})
+        a = dict(name={"id": 1, "text": ""})
+        b = dict(name={"id": 2, "text": ""})
+        for items in ({"a": a}, {"b": b}, {"a": a, "b": dict(name={"id": 3, "text": ""})},
+                      {"a": dict(name="  "), "b": b}, {"a": a, "b": dict(name="b")}):
+            with self.subTest(items=items):
+                tables["ItemTable"] = items
+
+                def load(game, fetch, previous):
+                    if game == "endfield":
+                        return "bad", list(endfield(tables.__getitem__, "url"))
+                    return "other", None
+
+                warn = Mock()
+                with patch("plugins.deepark_game_knowledge.sync.notices", return_value=("n", None)), \
+                        patch("plugins.deepark_game_knowledge.sync.game_data", side_effect=load):
+                    refresh(self.db, 0, threading.Event(), warn)
+                warn.assert_called_once_with("endfield_data", "ValueError")
+                row = self.search("产物 配方", "endfield")[0]
+                self.assertEqual(row["version"], "good")
+                self.assertEqual(row["excerpt"], "原料")
+                self.assertTrue(row["stale"])
 
     def test_output_bounds_and_literal_queries(self):
         self.db = Catalog(self.db.path.with_name("bounds.sqlite"))

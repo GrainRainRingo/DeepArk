@@ -38,7 +38,7 @@ def arknights(table, url):
     patch = table("char_patch_table")
     skills = table("skill_table")
     handbook = table("handbook_info_table")["handbookDict"]
-    # 转职形态共用基础档案，NPC 档案没有可用干员记录。
+    # 转职形态的档案收录在基础干员名下，NPC 档案没有可用干员记录。
     playable = {cid for cid, char in people.items()
                 if cid.startswith("char_") and not char.get("isNotObtainable")}
     if not playable.issubset(handbook) or any(cid.startswith("char_") and cid not in people for cid in handbook):
@@ -74,11 +74,17 @@ def arknights(table, url):
                 if row["duration"] > 0:
                     body.append(f'持续{number(row["duration"])}秒')
                 yield Entry(head, "\n".join(body), url, lv, lv == len(levels))
+        forms = patch.get("infos", {}).get(cid, {}).get("tmplIds")
         for part in handbook.get(cid, {}).get("storyTextAudio", []):
             for story in part["stories"]:
                 body = clean(story["storyText"])
                 if body:
-                    yield Entry(f'{name} 档案 {part["storyTitle"]}', body, url)
+                    form_ids = story.get("patchIdList") or []
+                    if any(i not in people or (forms is not None and i not in forms) for i in form_ids):
+                        raise ValueError("unknown operator form in handbook")
+                    jobs = "、".join(dict.fromkeys(JOBS[people[i]["profession"]] for i in form_ids))
+                    subject = f"{name} {jobs}" if jobs else name
+                    yield Entry(f'{subject} 档案 {part["storyTitle"]}', body, url)
     del people, skills, handbook
     rogue = table("roguelike_topic_table")
     for topic_id, topic in rogue["topics"].items():
@@ -151,16 +157,29 @@ def endfield(table, url):
         if title and body:
             yield Entry("教程 " + title, body, url)
 
-    items = {i: label(item["name"]) for i, item in table("ItemTable").items()}
-    machines = {i: label(m["name"]) for i, m in table("FactoryBuildingTable").items()}
+    items = table("ItemTable")
+    machines = table("FactoryBuildingTable")
+
+    def recipe_name(records, key):
+        ref = records.get(key, {}).get("name")
+        if isinstance(ref, dict) and ref.get("id"):
+            name = clean(texts.get(str(ref["id"])))
+        else:
+            name = label(ref) if ref else ""
+        if not key or not name or name == key:
+            raise ValueError("unresolved recipe reference")
+        return name
 
     def materials(groups):
-        return " + ".join(" / ".join(f'{items.get(x["id"]) or x["id"]}×{x["count"]}'
+        if not groups or any(not g["group"] for g in groups):
+            raise ValueError("missing recipe materials")
+        return " + ".join(" / ".join(f'{recipe_name(items, x["id"])}×{x["count"]}'
                                        for x in g["group"]) for g in groups)
 
     for recipe in table("FactoryMachineCraftTable").values():
         inputs = materials(recipe["ingredients"])
         outputs = materials(recipe["outcomes"])
-        machine = machines.get(recipe["machineId"])
-        if inputs and outputs and machine:
-            yield Entry(f"配方 {outputs} {machine}", f"{inputs} → {outputs}", url)
+        machine = recipe_name(machines, recipe["machineId"])
+        if byproduct := recipe.get("byproduct", {}).get("id"):
+            recipe_name(items, byproduct)
+        yield Entry(f"配方 {outputs} {machine}", f"{inputs} → {outputs}", url)
