@@ -35,9 +35,17 @@ JOBS = dict(CASTER="术师", TANK="重装", SUPPORT="辅助", WARRIOR="近卫",
 
 def arknights(table, url):
     people = table("character_table")
-    people.update(table("char_patch_table")["patchChars"])
+    patch = table("char_patch_table")
     skills = table("skill_table")
     handbook = table("handbook_info_table")["handbookDict"]
+    # 转职形态共用基础档案，NPC 档案没有可用干员记录。
+    playable = {cid for cid, char in people.items()
+                if cid.startswith("char_") and not char.get("isNotObtainable")}
+    if not playable.issubset(handbook) or any(cid.startswith("char_") and cid not in people for cid in handbook):
+        raise ValueError("inconsistent operator and handbook tables")
+    people.update(patch["patchChars"])
+    if any(cid not in people for info in patch.get("infos", {}).values() for cid in info["tmplIds"]):
+        raise ValueError("missing operator form")
     for cid, char in people.items():
         if not cid.startswith("char_") or char.get("isNotObtainable"):
             continue
@@ -56,6 +64,8 @@ def arknights(table, url):
             if not skill["skillId"]:
                 continue
             levels = skills[skill["skillId"]]["levels"]
+            if not levels:
+                raise ValueError("missing skill levels")
             for lv, row in enumerate(levels, 1):
                 sp = row["spData"]
                 label = f"{lv}级" if lv <= 7 else "专" + "一二三"[lv - 8]
@@ -100,10 +110,12 @@ def endfield(table, url):
     growth = table("CharGrowthTable")
     patches = table("SkillPatchTable")
     people = table("CharacterTable")
+    if people.keys() != growth.keys():
+        raise ValueError("inconsistent character and growth tables")
     for cid, char in people.items():
         name = label(char["name"])
-        if not name:
-            continue
+        if not name or not growth[cid]["skillGroupMap"]:
+            raise ValueError("incomplete character")
         yield Entry(name + " 资料", f'{char["rarity"]}星 {char["engName"]} {char["department"]}', url)
         for record in char["profileRecord"]:
             body = label(record["recordDesc"])
@@ -114,8 +126,13 @@ def endfield(table, url):
             head = f'{name} {kind} {label(group["name"])} 技能'
             stats = {}
             params = {}
+            if not group["skillIdList"]:
+                raise ValueError("missing skill references")
             for sid in group["skillIdList"]:
-                for row in patches[sid]["SkillPatchDataBundle"]:
+                levels = patches[sid]["SkillPatchDataBundle"]
+                if not levels:
+                    raise ValueError("missing skill levels")
+                for row in levels:
                     parts = stats.setdefault(row["level"], [])
                     params.setdefault(row["level"], []).extend(row["blackboard"])
                     for sub in row["subDescDataList"]:

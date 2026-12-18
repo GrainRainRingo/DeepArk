@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from plugins.deepark_game_knowledge.catalog import Catalog, Entry
 from plugins.deepark_game_knowledge.sync import game_data, notices, refresh
@@ -43,6 +43,7 @@ class GameCatalogTests(unittest.TestCase):
         self.assertEqual(self.search("测试 肉鸽")[0]["excerpt"], "效果")
 
     def test_output_bounds_and_literal_queries(self):
+        self.db = Catalog(self.db.path.with_name("bounds.sqlite"))
         self.db.publish("arknights_data", "a2", [
             Entry(f"角色{i}", "文" * 2000 + "关键字", "a") for i in range(10)
         ])
@@ -53,6 +54,53 @@ class GameCatalogTests(unittest.TestCase):
         for bad in ["", "x" * 81, "角色 13级"]:
             with self.assertRaises(ValueError):
                 self.search(bad)
+
+    def test_distinct_bodies_with_same_heading_and_repeated_duplicates(self):
+        self.db = Catalog(self.db.path.with_name("recipes.sqlite"))
+        self.db.publish("endfield_data", "v1", [
+            Entry("配方 产品×1 设备", "原料甲×1 → 产品×1", "b")
+        ] * 40 + [
+            Entry("配方 产品×1 设备", "原料乙×1 → 产品×1", "b"),
+            Entry("教程 终结技", "如何施放", "b"),
+            Entry("教程 终结技", "如何获得能量", "b"),
+        ])
+        recipes = self.search("产品 配方", "endfield")
+        text = "\n".join(r["excerpt"] for r in recipes)
+        self.assertEqual(text.count("原料甲"), 1)
+        self.assertIn("原料乙", text)
+        tips = self.search("终结技 教程", "endfield")
+        self.assertIn("如何施放", str(tips))
+        self.assertIn("如何获得能量", str(tips))
+
+    def test_panel_level_belongs_to_the_requested_phase(self):
+        self.db = Catalog(self.db.path.with_name("panel.sqlite"))
+        self.db.publish("arknights_data", "a", [
+            Entry("甲 术师 面板", "精1 Lv70 生命700\n精2 Lv80 生命900", "a")
+        ])
+        for level in ("Lv80", "80级", "lv. 80"):
+            self.assertIn("生命900", self.search("甲 术师 精2 面板 " + level)[0]["excerpt"])
+        self.assertFalse(self.search("甲 术师 精1 面板 Lv80"))
+        self.assertFalse(self.search("甲 面板 Lv8"))
+        with self.assertRaises(ValueError):
+            self.search("甲 技能 Lv80")
+
+    def test_shrinking_source_retains_previous_snapshot_and_marks_stale(self):
+        self.db = Catalog(self.db.path.with_name("shrink.sqlite"))
+        skills = [Entry(f"甲{i} 技能", "旧版", "b", 1) for i in range(10)]
+        notes = [Entry(f"教程 {i}", "正文", "b") for i in range(100)]
+        self.db.publish("endfield_data", "good", skills + notes)
+        for sample in (skills[:1] + notes, skills[:1] + notes[:1]):
+            warn = Mock()
+            with patch("plugins.deepark_game_knowledge.sync.notices", return_value=("n", [notes[0]])), \
+                    patch("plugins.deepark_game_knowledge.sync.game_data", side_effect=[
+                        ("ok", skills), ("bad", sample)]):
+                refresh(self.db, 0, threading.Event(), warn)
+            warn.assert_called_once_with("endfield_data", "ValueError")
+            row = self.search("甲9", "endfield")[0]
+            self.assertEqual(row["version"], "good")
+            self.assertTrue(row["stale"])
+        self.db.publish("endfield_data", "fixed", skills[:-1] + notes)
+        self.assertFalse(self.search("甲1", "endfield")[0]["stale"])
 
     def test_rollback_and_source_isolation(self):
         with self.assertRaises(AttributeError):
@@ -104,6 +152,20 @@ class GameCatalogTests(unittest.TestCase):
 
 
 class GameTableTests(unittest.TestCase):
+    def test_endfield_character_and_growth_keys_must_match(self):
+        data = dict(I18nTextTable_CN={}, CharacterTable={}, CharGrowthTable={"missing": {}},
+                    SkillPatchTable={}, WikiTutorialPageTable={}, ItemTable={},
+                    FactoryBuildingTable={}, FactoryMachineCraftTable={})
+        with self.assertRaises(ValueError):
+            list(endfield(data.__getitem__, "url"))
+
+    def test_missing_operator_referenced_by_handbook(self):
+        data = dict(character_table={}, char_patch_table={"patchChars": {}}, skill_table={},
+                    handbook_info_table={"handbookDict": {"char_1": {}}},
+                    roguelike_topic_table={"topics": {}})
+        with self.assertRaises(ValueError):
+            list(arknights(data.__getitem__, "url"))
+
     def test_skill_rendering(self):
         row = dict(description="<@x>{ATK:0%}</> {-atk} {unknown}",
                    blackboard=[dict(key="atk", value=.125)])

@@ -142,6 +142,58 @@ class GameToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("模拟资料", await query())
             search.assert_called_once()
 
+    async def test_revocation_during_final_permission_read(self):
+        for key, cache_key in (
+            ("tool_permissions", ("global", "global", "tool_permissions")),
+            ("session_plugin_config", ("umo", self.scope, "session_plugin_config")),
+            ("session_service_config", ("umo", self.scope, "session_service_config")),
+        ):
+            with self.subTest(key=key), patch.dict(main.sp._cache, {cache_key: {}}):
+                pending = asyncio.Event()
+                resume = asyncio.Event()
+                reads = 0
+
+                async def read(**kw):
+                    nonlocal reads
+                    if kw["key"] == "session_service_config":
+                        reads += 1
+                        if reads == 2:
+                            pending.set()
+                            await resume.wait()
+                    return {}
+
+                with patch.object(main.sp, "get_async", side_effect=read):
+                    task = asyncio.create_task(self.game.lookup(self.event, "arknights", "甲"))
+                    try:
+                        await asyncio.wait_for(pending.wait(), timeout=3)
+                        # 模拟 SDK 在数据库写入前替换缓存，撤销后恢复也必须丢弃旧查询。
+                        with main.sp._cache_lock:
+                            main.sp._cache[cache_key] = {
+                                "tool_permissions": {"_default": {main.TOOL: "admin"}},
+                                "session_plugin_config": {self.scope: {"disabled_plugins": [main.NAME]}},
+                                "session_service_config": {"session_enabled": False},
+                            }[key]
+                            if key == "session_service_config":
+                                main.sp._cache[cache_key] = {}
+                    finally:
+                        resume.set()
+                    self.assertIn("无游戏资料查询权限", await task)
+                    with main.sp._cache_lock:
+                        main.sp._cache[cache_key] = {}
+                    self.assertIn("模拟资料", await self.game.lookup(self.event, "arknights", "甲"))
+
+    async def test_reauthorization_during_search_does_not_revalidate_old_request(self):
+        key = ("global", "global", "tool_permissions")
+
+        def search(*args):
+            with main.sp._cache_lock:
+                main.sp._cache[key] = {"_default": {main.TOOL: "admin"}}
+                main.sp._cache[key] = {}
+            return "模拟资料"
+
+        with patch.dict(main.sp._cache, {key: {}}), patch.object(self.game.catalog, "search", search):
+            self.assertIn("无游戏资料查询权限", await self.game.lookup(self.event, "arknights", "甲"))
+
     async def test_scheduler_is_opt_in_and_stops(self):
         instance = main.GameKnowledge(self.ctx, {"enabled": False})
         self.addAsyncCleanup(instance.terminate)

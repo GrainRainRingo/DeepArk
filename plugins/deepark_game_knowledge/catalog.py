@@ -3,6 +3,7 @@ import re
 import sqlite3
 import time
 import unicodedata
+from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,8 +36,17 @@ def terms_for(query, game):
     query = query.replace("肉鸽", " 集成战略 ").replace("普攻", "普通攻击")
     query = re.sub(r"([一二三123])技能", lambda m: " " + "一二三"["123一二三".index(m[1]) % 3] + "技能 ", query)
     level = 0
+    panel = ""
     match = re.search(r"专([一二三123])|lv\.?\s*(\d+)级?|(\d+)级", query)
-    if match:
+    if match and "面板" in query and not match[1]:
+        # 面板只收录各阶段满级数据。阶段和等级必须出现在同一行。
+        panel = f"lv{int(match[2] or match[3])} "
+        query = query[:match.start()] + " " + query[match.end():]
+        phase = re.search(r"精(?:英)?([012零一二])", query)
+        if phase:
+            panel = f'精{"012零一二".index(phase[1]) % 3} ' + panel
+            query = query[:phase.start()] + " " + query[phase.end():]
+    elif match:
         highest = 10 if game == "arknights" else 12
         level = highest - 2 + "123一二三".index(match[1]) % 3 if match[1] else int(match[2] or match[3])
         if not 1 <= level <= highest:
@@ -44,6 +54,8 @@ def terms_for(query, game):
         query = query[:match.start()] + " " + query[match.end():]
     query = re.sub(r"(连携技|战技|终结技|普通攻击|档案|配方|教程|公告|面板|(?<![一二三])技能)", r" \1 ", query)
     terms = list(dict.fromkeys(query.split()))
+    if panel:
+        terms.append(panel)
     if level and not any("技能" in x for x in terms):
         terms.append("技能")
     if not terms or len(terms) > 8:
@@ -53,6 +65,15 @@ def terms_for(query, game):
 
 def stamp(ts):
     return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+
+
+def category(title, level):
+    if level:
+        return "技能"
+    for prefix in ("配方", "教程", "公告", "集成战略"):
+        if title.startswith(prefix + " "):
+            return prefix
+    return "档案" if " 档案 " in title else "角色"
 
 
 class Catalog:
@@ -86,6 +107,13 @@ class Catalog:
             if entries is not None:
                 if not entries:
                     raise ValueError("empty snapshot")
+                db.execute("BEGIN IMMEDIATE")
+                previous = Counter(category(title, level) for title, level in
+                                   db.execute("SELECT title,level FROM docs WHERE source=?", (source,)))
+                incoming = Counter(category(e.title, e.level) for e in entries)
+                # 分类别比较，避免教程增长掩盖角色或技能表截断。
+                if any(incoming[kind] * 5 <= count * 4 for kind, count in previous.items()):
+                    raise ValueError("snapshot category shrank by at least 20%")
                 db.execute("DELETE FROM docs WHERE source=?", (source,))
                 db.executemany("INSERT INTO docs VALUES (?,?,?,?,?,?,?,?,?)", (
                     (source, e.title, e.body, e.url, e.level, e.maximum, e.published,
@@ -110,24 +138,31 @@ class Catalog:
         score = "+".join("(instr(heading,?)>0)" for _ in terms)
         sql = f"""SELECT d.source,title,body,url,published,version,checked,failed
                   FROM docs d JOIN sources USING(source) WHERE {' AND '.join(filters)}
-                  ORDER BY ({score}) DESC, instr(heading,?)=1 DESC, published DESC, d.rowid LIMIT 32"""
+                  GROUP BY d.source,title,body,url,published
+                  ORDER BY ({score}) DESC, instr(heading,?)=1 DESC, published DESC, min(d.rowid) LIMIT 32"""
         with closing(sqlite3.connect(self.path)) as db:
             rows = db.execute(sql, [*params, *terms, terms[0]]).fetchall()
-        found, seen = [], set()
+        found, grouped = [], {}
         for source, title, body, url, published, version, checked, failed in rows:
-            if title in seen:
-                continue
-            seen.add(title)
             positions = [normalize(body).find(t) for t in terms if t not in normalize(title).replace(" ", "")]
-            start = max(0, max(positions, default=0) - 90)
-            item = dict(title=title[:140], excerpt=body[start:start + 550], url=url,
+            start = max(0, max(positions, default=0) - 90) if len(body) > 550 else 0
+            excerpt = body[start:start + 550]
+            key = source, title, url, published
+            if key in grouped:
+                prior = grouped[key]
+                combined = prior["excerpt"] + "\n\n" + excerpt
+                if len(combined) <= 550:
+                    prior["excerpt"] = combined
+                    continue
+            if len(found) == 5:
+                continue
+            item = dict(title=title[:140], excerpt=excerpt, url=url,
                         source="官网" if published else "社区数据表", version=version,
                         checked=stamp(checked), stale=bool(failed or time.time() - checked > max_age))
             if published:
                 item["published"] = stamp(published)
             found.append(item)
-            if len(found) == 5:
-                break
+            grouped[key] = item
         result = {"game": game, "results": found}
         if not found:
             result["status"] = {s: ("尚无快照" if not t else "更新失败或过期"

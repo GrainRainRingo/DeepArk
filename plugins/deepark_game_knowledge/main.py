@@ -69,21 +69,34 @@ class GameKnowledge(Star):
                 and ("*" in plugins or NAME in plugins)
                 and cfg.get("provider_settings", {}).get("enable", True))
 
-    async def _allowed(self, event):
+    def _versions(self, scope):
+        # AstrBot 4.29.3 写入时先替换缓存对象。保留引用以识别撤权后恢复原值的写入。
+        tool = self.context.get_llm_tool_manager().get_func(TOOL)
+        with sp._cache_lock:
+            return (
+                tool,
+                sp._cache.get(("umo", scope, "session_plugin_config")),
+                sp._cache.get(("global", "global", "tool_permissions")),
+                sp._cache.get(("umo", scope, "session_service_config")),
+            )
+
+    async def _allowed(self, event, scope, versions):
         if not self._eligible(event):
             return False
-        scope = event.unified_msg_origin
         prefs = await sp.get_async(scope="umo", scope_id=scope, key="session_plugin_config", default={})
         if NAME in prefs.get(scope, {}).get("disabled_plugins", []):
+            return False
+        flags = await sp.get_async(scope="umo", scope_id=scope, key="session_service_config", default={})
+        if not flags.get("session_enabled", True) or not flags.get("llm_enabled", True):
             return False
         permissions = await sp.global_get("tool_permissions", {})
         role = permissions.get("_default", {}).get(TOOL, "member")
         if role != "member" and not (role == "admin" and event.is_admin()):
             return False
-        flags = await sp.get_async(scope="umo", scope_id=scope, key="session_service_config", default={})
-        tool = self.context.get_llm_tool_manager().get_func(TOOL)
-        return (tool is not None and tool.active and tool.handler_module_path == __name__ and self._eligible(event)
-                and flags.get("session_enabled", True) and flags.get("llm_enabled", True))
+        tool = versions[0]
+        return (event.unified_msg_origin == scope and self._eligible(event)
+                and tool is not None and tool.active and tool.handler_module_path == __name__
+                and all(old is live for old, live in zip(versions, self._versions(scope))))
 
     @filter.on_llm_request(priority=-90)
     async def filter_request(self, event: AstrMessageEvent, req: ProviderRequest):
@@ -104,12 +117,14 @@ class GameKnowledge(Star):
         if not isinstance(query, str) or not isinstance(game, str) or game.strip().lower() not in GAMES:
             return "请指定 arknights 或 endfield 及简短关键词。"
         try:
+            scope = event.unified_msg_origin
+            versions = self._versions(scope)
             async with self.slots:
-                if not await self._allowed(event):
+                if not await self._allowed(event, scope, versions):
                     return denied
                 result = await asyncio.to_thread(self.catalog.search, GAMES[game.strip().lower()],
                                                  query, self.interval)
-                return result if await self._allowed(event) else denied
+                return result if await self._allowed(event, scope, versions) else denied
         except ValueError:
             return "请缩短游戏关键词或检查技能等级。"
         except Exception as exc:
