@@ -1,0 +1,17 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "启用游戏资料查询和后台同步",
+    "default": false
+  },
+  "allowed_sessions": {
+    "type": "list",
+    "description": "允许查询的 QQ 群 UMO 完整列表，空列表禁用",
+    "default": []
+  },
+  "refresh_hours": {
+    "type": "int",
+    "default": 6,
+    "description": "公告与数据版本检查间隔（小时，1 至 168）"
+  }
+}

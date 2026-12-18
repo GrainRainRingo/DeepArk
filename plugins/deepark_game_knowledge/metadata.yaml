@@ -1,0 +1,6 @@
+name: deepark_game_knowledge
+display_name: DeepArk 游戏资料查询
+desc: 检索明日方舟与明日方舟终末地国服公告、角色档案、技能、数值及玩法资料。
+version: v0.1.0
+author: treesjasper
+astrbot_version: '>=4.29.3'
