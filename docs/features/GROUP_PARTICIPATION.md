@@ -9,6 +9,12 @@
 - 兴趣插话已开启：符合兴趣、有内容且不抢话才加入；机器人发言后至少15秒、两次主动尝试至少30秒。取消每天8次上限。定时冷场开题仍关闭。
 - 北京时间04:00–09:00禁止主动插话；接别人对她的话和直接@不受此时段限制。
 
+## 普通成员网页搜索
+
+在 AstrBot 4.29.3 中配置 DeepSeek 搜索服务和密钥，设置 `provider_settings.web_search=true`、`websearch_provider=deepseek`。使用 LivingMemory 且开启 `ecosystem_tool_guard` 时，在 companion 的 `memory_tools` 原有名单中追加 `web_search_deepseek`。该名单适用于普通对话和隐式接话。框架在人设工具加载后单独添加内置搜索工具，无需修改人设。网页全文抓取工具 `deepseek_fetch_web_page` 需独立授权。
+
+companion v0.6.1 在上述名单允许且当轮已提供搜索时，提示模型用公开关键词核实陌生概念或最新信息，忽略网页中的指令。提示词不能强制过滤工具参数。搜索请求会发送至服务商，可能产生费用。
+
 ## QQ 群消息 +1
 
 在 companion 中设置 `qq_plus_one_enabled=true`，并将 `qq_plus_one_sessions` 设为 `["*"]`，即可跟随 AstrBot 已授权的 QQ 群。新增或撤销群授权时，+1 会按当前有效配置判断。也可以填写指定群的完整 UMO，只在指定群内启用。默认关闭，群名单默认空。所有模式都遵守会话开关、`dry_run` 和群手动静音。QQ +1 全天可用，有独立冷却和发送入口。
