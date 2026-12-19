@@ -17,6 +17,12 @@ GAMES = {"arknights": "arknights", "明日方舟": "arknights", "endfield": "end
          "终末地": "endfield", "明日方舟：终末地": "endfield", "明日方舟终末地": "endfield"}
 
 
+class _EmptyGameRequestTools(ToolSet):
+    def __bool__(self):
+        # AstrBot 4.29.3 的 skills_like 遇到假值会跳过消息初始化。工具列表仍为空。
+        return True
+
+
 class GameKnowledge(Star):
     def __init__(self, context: Context, config):
         super().__init__(context, config)
@@ -106,7 +112,8 @@ class GameKnowledge(Star):
         if game is None:
             return
         if not self._eligible(event):
-            req.func_tool = ToolSet(tools=[t for t in tools.tools if t.name != TOOL])
+            remaining = [t for t in tools.tools if t.name != TOOL]
+            req.func_tool = ToolSet(tools=remaining) if remaining else _EmptyGameRequestTools()
             return
         search = tools.get_tool("web_search_deepseek")
         if game.active and search is not None and search.active:

@@ -7,7 +7,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core.agent.hooks import BaseAgentRunHooks
@@ -20,6 +20,7 @@ from astrbot.core.provider.func_tool_manager import FunctionToolManager
 from astrbot.core.provider.register import llm_tools
 from astrbot.core.star.star import star_map
 
+from plugins.deepark_companion.main import DeeparkCompanion
 from plugins.deepark_game_knowledge import main
 from plugins.deepark_game_knowledge.catalog import Catalog, Entry
 from plugins.deepark_topic_context.main import DeeparkTopicContext
@@ -91,6 +92,44 @@ class GameToolTests(unittest.IsolatedAsyncioTestCase):
         other = ProviderRequest(func_tool=None)
         await self.game.filter_request(self.event, other)
         self.assertIsNone(other.func_tool)
+
+    async def test_private_reply_after_companion_and_game_remove_last_tools(self):
+        search = "web_search_deepseek"
+        self.native["provider_settings"] = {"web_search": True, "websearch_provider": "deepseek",
+                                            "websearch_deepseek_key": ["synthetic"]}
+        with patch.object(main.sp, "get_async", AsyncMock(return_value=[])), patch.object(main.sp, "put_async"):
+            self.assertTrue(await self.manager.deactivate_llm_tool_async(search))
+        companion = DeeparkCompanion.__new__(DeeparkCompanion)
+        companion.context = self.ctx
+        companion.config = {"enabled": True, "memory_backend": "livingmemory",
+                            "ecosystem_tool_guard": True, "memory_tools": [search, main.TOOL]}
+        self.event.unified_msg_origin = "qq:FriendMessage:7"
+        self.event.get_group_id = lambda: ""
+        for mode in ("full", "skills_like"):
+            with self.subTest(mode=mode):
+                req = ProviderRequest(prompt="普通私聊问题", system_prompt="persona",
+                                      func_tool=self.manager.get_full_tool_set())
+                await _apply_web_search_tools(self.event, req, self.ctx)
+                self.assertFalse(req.func_tool.get_tool(search).active)
+                await companion.inject(self.event, req)
+                self.assertEqual(req.func_tool.names(), [main.TOOL])
+                await self.game.filter_request(self.event, req)
+                self.assertTrue(req.func_tool.empty())
+                self.assertEqual(req.system_prompt, "persona")
+
+                chat = AsyncMock(return_value=LLMResponse(role="assistant", completion_text="普通私聊回复"))
+                runner = ToolLoopAgentRunner()
+                context = ContextWrapper(context=SimpleNamespace(event=self.event, context=self.ctx))
+                await runner.reset(SimpleNamespace(provider_config={}, text_chat=chat), req, context,
+                                   FunctionToolExecutor(), BaseAgentRunHooks(), tool_schema_mode=mode)
+                self.assertIn("普通私聊问题", str(context.messages))
+                async for _ in runner.step_until_done(2):
+                    pass
+                chat.assert_awaited_once()
+                self.assertIn("普通私聊问题", str(chat.call_args.kwargs["contexts"]))
+                tools = chat.call_args.kwargs["func_tool"]
+                self.assertTrue(tools is None or tools.empty())
+                self.assertEqual(runner.final_llm_resp.completion_text, "普通私聊回复")
 
     async def test_lookup_preserves_model_messages(self):
         for buffered in (False, True):
