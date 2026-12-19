@@ -2,6 +2,26 @@
 
 按时间倒序记录已经完成的发布。新增发布时记录日期、操作人、源码提交、插件版本或镜像标识、配置差异、测试及健康检查、实际文件校验值、备份记录编号和回滚范围。实际主机账号、连接详情、备份路径保存在受限运维记录中。当前运行事实和通用流程见[运维说明](../OPERATIONS.md)。
 
+## 2026-12-19 普通成员搜索与游戏资料联网核实
+
+用户确认独占维护窗口后由 Codex 执行。北京时间 16:22:58 重启 AstrBot 4.29.3，加载 companion v0.6.1 和游戏资料插件 v0.1.1。发布提交 `70bf726cbd2f2b9186ac920ee6727b217cce82d2`（PR #17）与 `5e6597b` 的文件树一致。话题插件保留 v0.2.0，SnowLuma 未重启。
+
+沿用当天启用的 DeepSeek 搜索和普通成员工具名单。游戏资料无匹配或过期时，模型可按当轮权限联网核实。companion 移除已停用的搜索工具，并在调用内置搜索前过滤 `ori_question`。本次仅更新下表中的文件。AstrBot 和三个自研插件的配置文件 SHA-256 均未变化，未执行数据库迁移。
+
+在发布提交上使用 Python 3.12.15、AstrBot 4.29.3 运行 `python -m unittest discover -s tests/unit -v` 和 `python -m unittest discover -s tests/integration -t . -v`，分别通过 122 项和 173 项。覆盖搜索停用、参数过滤、话题历史共存和两个插件移除最后一个工具后的私聊回复。生产容器内 16 个 Python 文件编译通过。未发起收费搜索或发送 QQ 测试消息。
+
+重启约 30 秒和 60 秒后两次复验，WebUI 均返回 HTTP 200，OneBot 均有一条活动连接。三个自研插件版本正确，未见加载失败。游戏资料和话题插件授权的两个群一致，均在 AstrBot 白名单内。游戏资料库记录 4 个来源，失败数为 0。两个发布插件的 21 个仓库文件 SHA-256 均与发布提交一致。
+
+| 更新文件 | 生产 SHA-256 |
+|---|---|
+| companion/`_conf_schema.json` | `dbfa4112cfdfcca32560822044847dc57944ca9e0b6423ff6fa871e6a9cf4988` |
+| companion/`main.py` | `1a33b4d6ea02de1ed2ced501da01ee2d674a9028998a4344978ca63502ee857a` |
+| companion/`metadata.yaml` | `d6dc8044c2e7285f283ad91cdd1e0a4f90f28e8e24cadebab55aea43fe30e402` |
+| game_knowledge/`main.py` | `3953949b9f2f5df8dc433d8be051a21dbddce9b7908188eb01f3de6a0e793098` |
+| game_knowledge/`metadata.yaml` | `c05b8a606cce275a0a74798be30dc6dd380a4332a03978a621c9ad777ff10996` |
+
+备份记录编号 `search-20261219-02`。回滚前核对后续变更和受限目录中的校验清单，恢复表中 5 个文件至 companion v0.6.0 和游戏资料插件 v0.1.0，重启 AstrBot 并复验。保留搜索配置、聊天、记忆和游戏资料数据库。恢复旧版本后，companion 不再过滤 `ori_question`。如需关闭搜索，另按 `search-20261219-01` 处理。
+
 ## 2026-12-19 开启普通成员网页搜索
 
 用户确认独占维护窗口后由 Codex 执行。北京时间 12:53 仅重启 AstrBot 4.29.3。生产代码保持不变，companion v0.6.0、话题 v0.2.0 和游戏资料 v0.1.0 的入口文件按 LF 校验，均与已合并的 `037bd561645b8f32ed73cb9f646422b673f29e38` 一致。
