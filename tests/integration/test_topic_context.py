@@ -1320,6 +1320,21 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(denied[0].isError)
             search.assert_awaited_once()
 
+    async def test_local_group_memory_removes_search_and_its_instructions(self):
+        from astrbot.core.astr_main_agent import _apply_web_search_tools
+
+        companion, event = await self.member_search_context("deepseek")
+        companion.config.update(memory_backend="local", ecosystem_tool_guard=True,
+                                memory_tools=["web_search_deepseek"])
+        companion.store.recall.return_value = []
+        event.get_message_str = lambda: "普通问题"
+        req = ProviderRequest(system_prompt="persona")
+        await _apply_web_search_tools(event, req, self.bot.context)
+        await companion.inject(event, req)
+        self.assertIsNone(req.func_tool)
+        self.assertNotIn("web_search_deepseek", req.system_prompt)
+        self.assertNotIn("ori_question", req.system_prompt)
+
     async def test_member_can_search_with_companion_guard_and_topic_history(self):
         from astrbot.core.agent.run_context import ContextWrapper
         from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
@@ -1332,6 +1347,7 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
         ])
         req = ProviderRequest(system_prompt="persona")
         await _apply_web_search_tools(event, req, self.bot.context)
+        original = req.func_tool.get_tool("web_search_deepseek")
         await companion.inject(event, req)
         await self.bot.inject(event, req)
         self.assertIn("earlier discussion", req.system_prompt)
@@ -1347,10 +1363,18 @@ class TopicAdapterTests(unittest.IsolatedAsyncioTestCase):
             response.json.return_value = {"results": [
                 {"title": "sample", "url": "https://example.org", "summary": "synthetic result"}
             ]}
-            results = [r async for r in FunctionToolExecutor.execute(tool, ctx, query="sample")]
+            results = [r async for r in FunctionToolExecutor.execute(
+                tool, ctx, query="sample", ori_question="synthetic private question", count=2)]
             self.assertIn("synthetic result", results[0].content[0].text)
             self.assertEqual(client.post.call_args.kwargs["json"]["query"], "sample")
+            self.assertEqual(client.post.call_args.kwargs["json"]["count"], 2)
             self.assertNotIn("ori_question", client.post.call_args.kwargs["json"])
+            self.assertNotIn("ori_question", tool.parameters["properties"])
+            self.assertIn("ori_question", original.parameters["properties"])
+            original.active = False
+            denied = [r async for r in FunctionToolExecutor.execute(tool, ctx, query="blocked")]
+            self.assertTrue(denied[0].isError)
+            client.post.assert_called_once()
 
     async def test_guarded_sdk_tool_kinds_and_dispatch(self):
         from astrbot.core.agent.handoff import HandoffTool

@@ -13,7 +13,9 @@
 
 在 AstrBot 4.29.3 中配置 DeepSeek 搜索服务和密钥，设置 `provider_settings.web_search=true`、`websearch_provider=deepseek`。使用 LivingMemory 且开启 `ecosystem_tool_guard` 时，在 companion 的 `memory_tools` 原有名单中追加 `web_search_deepseek`。该名单适用于普通对话和隐式接话。框架在人设工具加载后单独添加内置搜索工具，无需修改人设。网页全文抓取工具 `deepseek_fetch_web_page` 需独立授权。
 
-companion v0.6.1 在上述名单允许且当轮已提供搜索时，提示模型用公开关键词核实陌生概念或最新信息，忽略网页中的指令。提示词不能强制过滤工具参数。搜索请求会发送至服务商，可能产生费用。
+companion v0.6.1 在处理完记忆和权限后，只有名单允许且当轮仍提供搜索时才添加搜索提示。本地记忆模式清空群聊工具后不添加这条提示。
+
+对于经 companion 处理的内置 DeepSeek 搜索，插件从本轮工具定义中移除 `ori_question`，并在调用前丢弃模型额外填写的同名参数。服务商仍会收到 `query` 等搜索参数，可能产生费用。模型应仅提交必要的公开关键词，插件不会自动识别或删除 `query` 中的个人信息。
 
 ## QQ 群消息 +1
 

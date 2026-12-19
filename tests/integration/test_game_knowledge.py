@@ -94,12 +94,18 @@ class GameToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(other.func_tool)
 
     async def test_lookup_only_sends_answer(self):
+        for buffered in (False, True):
+            for wait in ("让我查一下甲的档案。", "让我查一下 甲的档案。", "让我查一下"):
+                with self.subTest(buffered=buffered, wait=wait):
+                    await self.check_lookup_reply(wait, buffered)
+
+    async def check_lookup_reply(self, wait, buffered):
         inputs = []
 
         async def chat(**kwargs):
             inputs.append(str(kwargs["contexts"]))
             if len(inputs) == 1:
-                return LLMResponse(role="assistant", completion_text="让我查一下甲的档案。", tools_call_name=[main.TOOL],
+                return LLMResponse(role="assistant", completion_text=wait, tools_call_name=[main.TOOL],
                                    tools_call_args=[{"game": "arknights", "query": "甲 档案"}],
                                    tools_call_ids=["game-call"])
             return LLMResponse(role="assistant", completion_text="我再查一下…模拟回复")
@@ -122,7 +128,8 @@ class GameToolTests(unittest.IsolatedAsyncioTestCase):
         event.set_result = lambda result: event.set_extra("result", result)
         event.clear_result = lambda: event.set_result(None)
         sent = []
-        async for _ in run_agent(runner, max_step=3, show_tool_use=False):
+        async for _ in run_agent(runner, max_step=3, show_tool_use=False,
+                                 buffer_intermediate_messages=buffered):
             await self.game.remove_lookup_preamble(event)
             if event.get_result():
                 sent.append(event.get_result().get_plain_text())
@@ -131,6 +138,15 @@ class GameToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("模拟资料", inputs[0])
         self.assertIn("模拟资料", inputs[1])
         self.assertIn("synthetic", inputs[1])
+
+    async def test_merged_wait_messages_preserve_answer_and_following_components(self):
+        self.event.set_extra(main.REPLY_MODE, "final")
+        result = MessageEventResult(result_content_type=ResultContentType.LLM_RESULT)
+        result.message("让我查一下 甲的档案。").message("我再搜一下公告。")
+        result.message("让我查一下...甲的档案如下。").message("资料来源")
+        self.event.get_result = lambda: result
+        await self.game.remove_lookup_preamble(self.event)
+        self.assertEqual(result.get_plain_text(), "甲的档案如下。 资料来源")
 
     async def test_wait_message_does_not_replace_unrelated_results(self):
         request = ProviderRequest(func_tool=self.manager.get_full_tool_set())

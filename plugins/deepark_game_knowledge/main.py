@@ -21,7 +21,7 @@ LOOKUP_INTRO = (
     r"(?:(?:查|搜|查询|查找|搜索|核实)(?:一下|下)|查一查|搜一搜)"
 )
 PREAMBLE = re.compile(LOOKUP_INTRO + r"(?:资料|数据库|公告)?[啊呀哦哈噢喔~～]*(?:[。！!，,、….：:\s]+|$)")
-WAIT_MESSAGE = re.compile(LOOKUP_INTRO + r"[^。！？!?，,；;：:\n…]{0,48}[。！!….\s]*")
+WAIT_MESSAGE = re.compile(LOOKUP_INTRO + r"[^。！？!?，,；;：:\n….]{0,48}[。！!….\s]*")
 GAMES = {"arknights": "arknights", "明日方舟": "arknights", "endfield": "endfield",
          "终末地": "endfield", "明日方舟：终末地": "endfield", "明日方舟终末地": "endfield"}
 
@@ -145,21 +145,21 @@ class GameKnowledge(Star):
         result = event.get_result()
         if not result or not result.is_llm_result() or not result.chain:
             return
-        first = result.chain[0]
-        if not isinstance(first, Plain):
+        # 合并消息时，中间回复和最终回复是同一条消息链中的独立组件。
+        # 先匹配整句，避免把“让我查一下 甲的档案。”裁成“甲的档案。”。
+        while result.chain and isinstance(result.chain[0], Plain):
+            first = result.chain[0]
+            if WAIT_MESSAGE.fullmatch(first.text) or PREAMBLE.fullmatch(first.text):
+                if len(result.chain) > 1:
+                    result.chain.pop(0)
+                    continue
+                if mode == "final":
+                    first.text = "暂时无法确认这项资料。"
+                else:
+                    event.clear_result()
+                return
+            first.text = PREAMBLE.sub("", first.text, count=1)
             return
-        match = PREAMBLE.match(first.text)
-        if match and match.end() < len(first.text):
-            first.text = first.text[match.end():]
-            return
-        if not match and (mode == "final" or not WAIT_MESSAGE.fullmatch(first.text)):
-            return
-        if len(result.chain) > 1:
-            result.chain.pop(0)
-        elif mode == "final":
-            first.text = "暂时无法确认这项资料。"
-        else:
-            event.clear_result()
 
     @filter.llm_tool(name=TOOL)
     async def lookup(self, event: AstrMessageEvent, game: str, query: str) -> str:
