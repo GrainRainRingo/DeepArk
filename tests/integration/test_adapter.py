@@ -6,7 +6,7 @@ import tempfile
 import time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from plugins.deepark_companion.main import DeeparkCompanion
 from plugins.deepark_companion.core import Store
@@ -253,6 +253,85 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             req.func_tool=ToolSet(tools=[FunctionTool(name=n,description='test',parameters={'type':'object'}) for n in ['recall_long_term_memory','llm_publish_feed','send_message_to_user']])
             await self.bot.inject(event,req)
             self.assertEqual([t.name for t in req.func_tool.tools],expected)
+
+    async def test_deepseek_execution_without_topic_history(self):
+        for mode in ("full", "skills_like"):
+            for state in ("enabled", "disabled", "revoked", "disabled_only"):
+                with self.subTest(mode=mode, state=state):
+                    await self.check_search_execution(mode, state)
+
+    async def check_search_execution(self, mode, state):
+        from astrbot.api.provider import LLMResponse
+        from astrbot.core.agent.hooks import BaseAgentRunHooks
+        from astrbot.core.agent.run_context import ContextWrapper
+        from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+        from astrbot.core.astr_main_agent import _apply_web_search_tools
+        from astrbot.core.provider.func_tool_manager import FunctionToolManager, sp
+
+        name = "web_search_deepseek"
+        manager = FunctionToolManager()
+        self.bot.context.get_config = lambda umo: self.native
+        self.bot.context.get_llm_tool_manager = lambda: manager
+        self.native["provider_settings"].update(web_search=True, websearch_provider="deepseek",
+                                                websearch_deepseek_key=["synthetic"])
+        other = FunctionTool(name="recall_long_term_memory", description="memory", parameters={"type": "object"})
+        self.bot.config.update(memory_backend="livingmemory", ecosystem_tool_guard=True,
+                               memory_tools=[name, other.name])
+        extras = {}
+        event = types.SimpleNamespace(unified_msg_origin=self.scope, is_admin=lambda: False,
+                                      get_group_id=lambda: "42", get_sender_id=lambda: "member",
+                                      get_extra=extras.get, set_extra=extras.__setitem__)
+        keep = [] if state == "disabled_only" else [other]
+        req = ProviderRequest(prompt="synthetic", system_prompt="persona", func_tool=ToolSet(tools=keep))
+
+        async def disable():
+            with patch.object(sp, "get_async", AsyncMock(return_value=[])), patch.object(sp, "put_async"):
+                self.assertTrue(await manager.deactivate_llm_tool_async(name))
+
+        disabled = state in ("disabled", "disabled_only")
+        if disabled:
+            await disable()
+        await _apply_web_search_tools(event, req, self.bot.context)
+        shared = req.func_tool
+        shared_names = shared.names()
+        original = shared.get_tool(name)
+        self.assertIsNotNone(original)
+        await self.bot.inject(event, req)
+        if disabled:
+            self.assertIsNot(req.func_tool, shared)
+            self.assertEqual(req.func_tool.names(), [tool.name for tool in keep])
+            self.assertNotIn(name, req.system_prompt)
+        if state == "revoked":
+            await disable()
+
+        # 即使模型请求未向其展示的工具，也必须在发出 HTTP 请求前拦截。
+        chat = AsyncMock(return_value=LLMResponse(
+            role="assistant", tools_call_name=[name], tools_call_ids=["search"],
+            tools_call_args=[{"query": "sample", "ori_question": "synthetic private question"}]))
+        runner = ToolLoopAgentRunner()
+        context = ContextWrapper(context=types.SimpleNamespace(event=event, context=self.bot.context))
+        await runner.reset(types.SimpleNamespace(provider_config={}, text_chat=chat), req, context,
+                           FunctionToolExecutor(), BaseAgentRunHooks(), tool_schema_mode=mode)
+        self.assertIn("synthetic", str(context.messages))
+        with patch("astrbot.core.tools.web_search_tools.aiohttp.ClientSession") as session:
+            client = session.return_value.__aenter__.return_value
+            client.post = Mock(return_value=AsyncMock())
+            response = client.post.return_value.__aenter__.return_value
+            response.status = 200
+            response.json.return_value = {"results": [{"title": "sample", "url": "https://example.org"}]}
+            async for _ in runner.step():
+                pass
+            chat.assert_awaited()
+            if state == "enabled":
+                client.post.assert_called_once()
+                self.assertNotIn("ori_question", client.post.call_args.kwargs["json"])
+            else:
+                session.assert_not_called()
+        self.assertIs(shared.get_tool(name), original)
+        self.assertEqual(shared.names(), shared_names)
+        self.assertIn("ori_question", original.parameters["properties"])
 
     async def test_livingmemory_keeps_native_context_without_old_memory(self):
         self.bot.config['memory_backend']='livingmemory'

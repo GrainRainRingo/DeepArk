@@ -2,9 +2,11 @@
 
 ## 当前生产
 
-截至 2026-12-17 话题插件发布复验，AstrBot 与 SnowLuma 运行中。SnowLuma 通过 OneBot 反向 WebSocket 接入 AstrBot，并只读挂载 AstrBot 的共享数据用于媒体。旧 NapCat 容器停用。
+截至 2026-12-19 网页搜索配置复验，AstrBot 与 SnowLuma 运行中。SnowLuma 通过 OneBot 反向 WebSocket 接入 AstrBot，并只读挂载 AstrBot 的共享数据用于媒体。旧 NapCat 容器停用。
 
 - AstrBot 4.29.3。companion v0.6.0 沿用发布提交 `86b4585`，话题插件 v0.2.0 已更新至 `f37fece`（PR #14）。
+- 已启用 DeepSeek 网页搜索。companion 保持 `ecosystem_tool_guard=true`，普通成员工具名单为 `recall_long_term_memory`、`memorize_long_term_memory`、`deepark_game_lookup` 和 `web_search_deepseek`。网页抓取未加入名单，管理员社交工具权限未变。搜索可产生服务商费用。未通过真实搜索验证密钥和额度。
+- [游戏资料查询](features/GAME_KNOWLEDGE.md) v0.1.0 对两个群启用，每 6 小时检查更新。此次仅修改生产配置，未部署新的搜索提示词与参数过滤代码。
 - 引用群聊历史时保留当轮已授权工具。带话题历史的请求在 `skills_like` 模式下首次就提供完整工具参数定义。运行中的后台代理若在发送时发现会话或来源工具撤权，同一原始请求最多可向原会话尝试一次纯文字发送，内容可能包含撤权前可见的信息。重置、清除历史、主动取消或权限读取失败时禁止这次发送。
 - companion 群参与和话题插件均启用。companion 每次检查会话有效配置的 `platform_settings.id_whitelist` 和插件开关。即使 AstrBot 白名单总开关关闭，也需要显式群条目。空列表拒绝所有群。话题文字分类已配置，图片话题识别的 `image_provider_id` 为空。
 - QQ +1 自动跟随 AstrBot 当前有效的 QQ 群授权。生产 `qq_plus_one_sessions` 设为 `["*"]`，发布时涵盖两个群，全天按独立的 180 秒冷却跟发。
@@ -16,7 +18,7 @@
 
 SSH 目标、生产根目录、操作账号、端口及备份位置以团队受限运维记录为准。在本机 `~/.ssh/config` 定义 SSH 别名。在 DeepArk 检出根目录的 `.env.local` 写入 `PRODUCTION_SSH_HOST=your-ssh-alias`，将示例值替换为自己的 SSH 别名。`.env.local` 已由 Git 忽略，供当前检出使用。`AGENTS.local.md` 记录受限运维记录入口和本机说明。
 
-- 插件部署目录为 AstrBot 数据目录下的 `plugins/astrbot_plugin_deepark_companion` 和 `plugins/astrbot_plugin_deepark_topic_context`。
+- 三个自研插件在 AstrBot 数据目录的 `plugins/` 下，目录分别为 `astrbot_plugin_deepark_companion`、`astrbot_plugin_deepark_topic_context` 和 `astrbot_plugin_deepark_game_knowledge`。
 - 插件配置在 AstrBot 数据目录的 `config/` 下，生产服务配置由发布人按受限记录定位。
 - 人工评估脚本的环境变量按次传入，见[脚本清单](SCRIPT_INVENTORY.md)。依赖环境变量的工具读取进程环境。若将来统一维护工具环境文件，由操作人显式加载并导出变量。
 

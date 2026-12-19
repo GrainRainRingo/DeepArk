@@ -92,12 +92,12 @@
   "ecosystem_tool_guard": {
     "type": "bool",
     "default": false,
-    "description": "仅允许列出的记忆和管理员社交工具"
+    "description": "仅保留普通成员工具和符合条件的管理员工具"
   },
   "memory_tools": {
     "type": "list",
     "default": [],
-    "description": "允许的记忆工具"
+    "description": "普通成员可用的工具名称。使用 DeepSeek 搜索时需在 AstrBot 开启联网搜索并在此添加 web_search_deepseek"
   },
   "admin_social_tools": {
     "type": "list",
