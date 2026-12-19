@@ -16,7 +16,6 @@ from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunne
 from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
 from astrbot.core.astr_agent_run_util import run_agent
 from astrbot.core.astr_main_agent import _apply_web_search_tools
-from astrbot.core.message.message_event_result import MessageEventResult, ResultContentType
 from astrbot.core.provider.func_tool_manager import FunctionToolManager
 from astrbot.core.provider.register import llm_tools
 from astrbot.core.star.star import star_map
@@ -93,14 +92,14 @@ class GameToolTests(unittest.IsolatedAsyncioTestCase):
         await self.game.filter_request(self.event, other)
         self.assertIsNone(other.func_tool)
 
-    async def test_lookup_only_sends_answer(self):
+    async def test_lookup_preserves_model_messages(self):
         for buffered in (False, True):
-            for wait in ("让我查一下甲的档案。", "让我查一下 甲的档案。", "让我查一下"):
-                with self.subTest(buffered=buffered, wait=wait):
-                    await self.check_lookup_reply(wait, buffered)
+            with self.subTest(buffered=buffered):
+                await self.check_lookup_reply(buffered)
 
-    async def check_lookup_reply(self, wait, buffered):
+    async def check_lookup_reply(self, buffered):
         inputs = []
+        wait = "让我查一下 甲的档案。"
 
         async def chat(**kwargs):
             inputs.append(str(kwargs["contexts"]))
@@ -108,18 +107,16 @@ class GameToolTests(unittest.IsolatedAsyncioTestCase):
                 return LLMResponse(role="assistant", completion_text=wait, tools_call_name=[main.TOOL],
                                    tools_call_args=[{"game": "arknights", "query": "甲 档案"}],
                                    tools_call_ids=["game-call"])
-            return LLMResponse(role="assistant", completion_text="我再查一下…模拟回复")
+            return LLMResponse(role="assistant", completion_text="模拟回复")
 
-        request = ProviderRequest(prompt="查询甲的档案", func_tool=self.manager.get_full_tool_set())
+        request = ProviderRequest(prompt="查询甲的档案", system_prompt="persona",
+                                  func_tool=self.manager.get_full_tool_set())
         await self.game.filter_request(self.event, request)
-        self.assertIn("查完直接回答", request.system_prompt)
-        self.assertNotIn("web_search_deepseek", request.system_prompt)
+        self.assertEqual(request.system_prompt, "persona")
         provider = SimpleNamespace(provider_config={}, text_chat=chat)
         runner = ToolLoopAgentRunner()
         context = ContextWrapper(context=SimpleNamespace(event=self.event, context=self.ctx))
-        hooks = BaseAgentRunHooks()
-        hooks.on_agent_done = lambda ctx, resp: self.game.finish_reply(ctx.context.event, resp)
-        await runner.reset(provider, request, context, FunctionToolExecutor(), hooks)
+        await runner.reset(provider, request, context, FunctionToolExecutor(), BaseAgentRunHooks())
         event = self.event
         event.trace = Mock()
         event.get_platform_id = lambda: "qq"
@@ -130,60 +127,30 @@ class GameToolTests(unittest.IsolatedAsyncioTestCase):
         sent = []
         async for _ in run_agent(runner, max_step=3, show_tool_use=False,
                                  buffer_intermediate_messages=buffered):
-            await self.game.remove_lookup_preamble(event)
             if event.get_result():
                 sent.append(event.get_result().get_plain_text())
-        self.assertEqual(sent, ["模拟回复"])
+        self.assertEqual(sent, [f"{wait} 模拟回复"] if buffered else [wait, "模拟回复"])
         self.assertEqual(len(inputs), 2)
         self.assertNotIn("模拟资料", inputs[0])
         self.assertIn("模拟资料", inputs[1])
         self.assertIn("synthetic", inputs[1])
+        self.assertEqual(runner.final_llm_resp.completion_text, "模拟回复")
 
-    async def test_merged_wait_messages_preserve_answer_and_following_components(self):
-        self.event.set_extra(main.REPLY_MODE, "final")
-        result = MessageEventResult(result_content_type=ResultContentType.LLM_RESULT)
-        result.message("让我查一下 甲的档案。").message("我再搜一下公告。")
-        result.message("让我查一下...甲的档案如下。").message("资料来源")
-        self.event.get_result = lambda: result
-        await self.game.remove_lookup_preamble(self.event)
-        self.assertEqual(result.get_plain_text(), "甲的档案如下。 资料来源")
-
-    async def test_wait_message_does_not_replace_unrelated_results(self):
-        request = ProviderRequest(func_tool=self.manager.get_full_tool_set())
-        await self.game.filter_request(self.event, request)
-        result = MessageEventResult().message("让我查一下")
-        self.event.get_result = lambda: result
-        self.event.clear_result = Mock()
-        await self.game.remove_lookup_preamble(self.event)
-        self.event.clear_result.assert_not_called()
-        result.result_content_type = ResultContentType.LLM_RESULT
-        await self.game.remove_lookup_preamble(self.event)
-        self.event.clear_result.assert_called_once()
-        self.event.clear_result.reset_mock()
-        self.cfg["enabled"] = False
-        await self.game.filter_request(self.event, request)
-        await self.game.remove_lookup_preamble(self.event)
-        self.event.clear_result.assert_not_called()
-
-    async def test_game_prompt_respects_available_search_and_preserves_unrelated_text(self):
-        request = ProviderRequest(system_prompt="persona", func_tool=self.manager.get_full_tool_set())
+    async def test_game_search_prompt_requires_both_active_tools(self):
         self.native["provider_settings"]["websearch_provider"] = "deepseek"
-        await _apply_web_search_tools(self.event, request, self.ctx)
-        await self.game.filter_request(self.event, request)
-        self.assertIn("本地资料无匹配", request.system_prompt)
-        self.assertIn("web_search_deepseek", request.system_prompt)
-        result = MessageEventResult(result_content_type=ResultContentType.LLM_RESULT).message("让我查一下。")
-        self.event.get_result = lambda: result
-        self.event.clear_result = Mock()
-        await self.game.finish_reply(self.event, LLMResponse(role="assistant", completion_text="让我查一下。"))
-        await self.game.remove_lookup_preamble(self.event)
-        self.event.clear_result.assert_not_called()
-        self.assertEqual(result.get_plain_text(), "让我查一下。")
-        await self.game.lookup(self.event, "arknights", "甲")
-        result.chain[0].text = "台词是“让我查一下”。"
-        await self.game.remove_lookup_preamble(self.event)
-        self.assertEqual(result.get_plain_text(), "台词是“让我查一下”。")
-        self.event.clear_result.assert_not_called()
+        for game_active, search_active in ((True, False), (False, True), (True, True)):
+            with self.subTest(game_active=game_active, search_active=search_active):
+                request = ProviderRequest(system_prompt="persona", func_tool=self.manager.get_full_tool_set())
+                await _apply_web_search_tools(self.event, request, self.ctx)
+                game = request.func_tool.get_tool(main.TOOL)
+                search = request.func_tool.get_tool("web_search_deepseek")
+                with patch.object(game, "active", game_active), patch.object(search, "active", search_active):
+                    await self.game.filter_request(self.event, request)
+                    if game_active and search_active:
+                        self.assertIn("本地资料无匹配", request.system_prompt)
+                        self.assertIn("web_search_deepseek", request.system_prompt)
+                    else:
+                        self.assertEqual(request.system_prompt, "persona")
 
     async def test_permissions_before_and_after_local_read(self):
         async def query():

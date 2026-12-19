@@ -6,7 +6,7 @@
 
 - AstrBot 4.29.3。companion v0.6.0 沿用发布提交 `86b4585`，话题插件 v0.2.0 已更新至 `f37fece`（PR #14）。
 - 已启用 DeepSeek 网页搜索。companion 保持 `ecosystem_tool_guard=true`，普通成员工具名单为 `recall_long_term_memory`、`memorize_long_term_memory`、`deepark_game_lookup` 和 `web_search_deepseek`。网页抓取未加入名单，管理员社交工具权限未变。搜索可产生服务商费用。未通过真实搜索验证密钥和额度。
-- [游戏资料查询](features/GAME_KNOWLEDGE.md) v0.1.0 对两个群启用，每 6 小时检查更新。此次仅修改生产配置，未部署游戏查询回复和搜索提示词改动。
+- [游戏资料查询](features/GAME_KNOWLEDGE.md) v0.1.0 对两个群启用，每 6 小时检查更新。此次仅修改生产配置，未部署新的搜索提示词与参数过滤代码。
 - 引用群聊历史时保留当轮已授权工具。带话题历史的请求在 `skills_like` 模式下首次就提供完整工具参数定义。运行中的后台代理若在发送时发现会话或来源工具撤权，同一原始请求最多可向原会话尝试一次纯文字发送，内容可能包含撤权前可见的信息。重置、清除历史、主动取消或权限读取失败时禁止这次发送。
 - companion 群参与和话题插件均启用。companion 每次检查会话有效配置的 `platform_settings.id_whitelist` 和插件开关。即使 AstrBot 白名单总开关关闭，也需要显式群条目。空列表拒绝所有群。话题文字分类已配置，图片话题识别的 `image_provider_id` 为空。
 - QQ +1 自动跟随 AstrBot 当前有效的 QQ 群授权。生产 `qq_plus_one_sessions` 设为 `["*"]`，发布时涵盖两个群，全天按独立的 180 秒冷却跟发。
