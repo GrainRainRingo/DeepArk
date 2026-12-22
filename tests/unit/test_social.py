@@ -7,10 +7,10 @@ from plugins.deepark_companion import social
 from plugins.deepark_companion.social import choose
 
 class SocialTests(unittest.TestCase):
-    def test_relaxed_interjection_boundary(self):
-        values={'action':'interject','interest':.6,'value':.45,'interruption':.4}
+    def test_interjection_score_boundaries(self):
+        values={'action':'interject','interest':.6,'value':.45,'interruption':.25}
         self.assertEqual(choose(self.decision(**values),['interject']),'interject')
-        for key,value in [('interest',.599),('value',.449),('interruption',.401)]:
+        for key,value in [('interest',.599),('value',.449),('interruption',.251)]:
             self.assertEqual(choose(self.decision(**{**values,key:value}),['interject']),'skip')
         self.assertEqual(choose(self.decision(**{**values,'action':'idle'}),['idle']),'skip')
         self.assertEqual(choose(self.decision(**{**values,'action':'skip'}),['interject']),'skip')
