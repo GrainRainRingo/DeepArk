@@ -2,9 +2,9 @@
 
 ## 当前生产
 
-截至 2026-12-19 PR #17 发布复验，AstrBot 与 SnowLuma 运行中。SnowLuma 通过 OneBot 反向 WebSocket 接入 AstrBot，并只读挂载 AstrBot 的共享数据用于媒体。旧 NapCat 容器停用。
+截至 2026-12-22 PR #19 发布复验，AstrBot 与 SnowLuma 运行中。SnowLuma 通过 OneBot 反向 WebSocket 接入 AstrBot，并只读挂载 AstrBot 的共享数据用于媒体。旧 NapCat 容器停用。
 
-- AstrBot 4.29.3。companion v0.6.1 与游戏资料插件 v0.1.1 来自 `70bf726`（PR #17），话题插件 v0.2.0 沿用 `f37fece`（PR #14）。
+- AstrBot 4.29.3。companion v0.6.1 在 `70bf726` 基础上更新了 `social.py`（`8980758`，PR #19），主动插话要求 `interruption ≤ 0.25`。游戏资料插件 v0.1.1 沿用 `70bf726`（PR #17），话题插件 v0.2.0 沿用 `f37fece`（PR #14）。
 - 已启用 DeepSeek 网页搜索。companion 保持 `ecosystem_tool_guard=true`，普通成员工具名单为 `recall_long_term_memory`、`memorize_long_term_memory`、`deepark_game_lookup` 和 `web_search_deepseek`。网页抓取未加入名单，管理员社交工具权限未变。搜索可产生服务商费用。未通过真实搜索验证密钥和额度。
 - [游戏资料查询](features/GAME_KNOWLEDGE.md) 对两个群启用，每 6 小时检查更新。当本轮游戏查询和网页搜索工具均可用时，模型可在本地无匹配或资料过期时联网核实。是否发起搜索由模型决定，网页结果不写入游戏数据库。
 - companion 从本轮请求移除已停用的内置 DeepSeek 搜索工具。启用时，companion 在调用前丢弃 `ori_question` 参数。服务商仍会收到模型生成的 `query`，其中的个人信息不会自动删除。
