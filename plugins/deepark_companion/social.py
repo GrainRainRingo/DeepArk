@@ -51,7 +51,7 @@ def evaluate(raw,allowed):
     if action=='skip':return result('skip','model_skip')
     if action not in allowed:return result('skip','action_not_allowed')
     if action=='followup' and addressed>=.6 and interruption<=.5:return result(action,'accepted')
-    if action=='interject' and interest>=.6 and value>=.45 and interruption<=.4:return result(action,'accepted')
+    if action=='interject' and interest>=.6 and value>=.45 and interruption<=.25:return result(action,'accepted')
     if action=='idle' and interest>=.7 and value>=.6 and interruption<=.3:return result(action,'accepted')
     return result('skip','below_threshold')
 
