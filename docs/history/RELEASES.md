@@ -10,6 +10,8 @@
 
 北京时间 15:14:53 重启 AstrBot 4.29.3。三个自研插件均已加载，WebUI 返回 HTTP 200，OneBot 有一条活动连接。companion 配置校验值未变，未迁移数据库。生产 `social.py` 的 SHA-256 为 `0adf5cee557af038a6edc7614e8b0ba15ee3d41a5db548fee52f0bd092c5234a`。
 
+15:15:07，companion 的社区资讯刷新任务记录一次 `HTTPError`，该轮刷新失败。该任务独立于插话评分，每 6 小时重试，复验时尚未确认下一次刷新结果。
+
 备份记录编号 `interruption-20261222-01`。恢复前核对后续变更和备份清单，仅恢复原 `social.py`（SHA-256 `5ab80e37fca4c9d626e19f5201dd9eb7f0143d61d965fae5fbcf6c817644028e`），重启 AstrBot 并复验。保留配置与数据库。
 
 ## 2026-12-19 普通成员搜索与游戏资料联网核实
